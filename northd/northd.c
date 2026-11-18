@@ -40,6 +40,7 @@
 #include "lib/ovn-nb-idl.h"
 #include "lib/ovn-sb-idl.h"
 #include "lib/ovn-util.h"
+#include "ovn-route-prio.h"
 #include "lib/lb.h"
 #include "lflow-mgr.h"
 #include "memory.h"
@@ -393,16 +394,6 @@ static const char *reg_ct_state[] = {
  *     dynamic-routing-redistribute={lb,nat}.
  *  6. routes learned from the outside via ovn-controller (e.g. bgp)
  *  7. (lowest priority) src-ip routes */
-#define ROUTE_PRIO_OFFSET_MULTIPLIER 12
-#define ROUTE_PRIO_OFFSET_PRIORITY_STATIC 10
-#define ROUTE_PRIO_OFFSET_IC_LEARNED_CONNECTED_WITH_TABLEID 8
-#define ROUTE_PRIO_OFFSET_CONNECTED 6
-#define ROUTE_PRIO_OFFSET_STATIC 4
-#define ROUTE_PRIO_OFFSET_REDISTRIBUTE 3
-#define ROUTE_PRIO_OFFSET_LEARNED 2
-
-#define ROUTE_PRIO_BASE_SHIFT ((MAX_PREFIX_LEN + 1) * \
-                              ROUTE_PRIO_OFFSET_MULTIPLIER)
 
 /* ovn_stages used by northd for logical switches and logical routers.
  * The first three components are combined to form the constant stage's
@@ -450,6 +441,14 @@ BUILD_ASSERT_DECL(
 BUILD_ASSERT_DECL(
     LOG_PIPELINE_EGRESS_LEN == SWITCH_OUT_N_STAGES ||
     LOG_PIPELINE_EGRESS_LEN == ROUTER_OUT_N_STAGES);
+
+/* ovn-controller uses the table numbers from ovn-route-prio.h to program
+ * flows into these stages; fail at startup if northd's stage list drifts. */
+OVS_CONSTRUCTOR(route_learned_table_ids_assert) {
+    ovs_assert(T_ROUTER_IN_IP_ROUTING.table == OVN_LR_IN_IP_ROUTING_TABLE);
+    ovs_assert(T_ROUTER_IN_IP_ROUTING_ECMP.table ==
+               OVN_LR_IN_IP_ROUTING_ECMP_TABLE);
+}
 
 bool
 ovn_stage_equal(const struct ovn_stage *a, const struct ovn_stage *b)
@@ -12999,41 +12998,6 @@ build_route_prefix_s(const struct in6_addr *prefix, unsigned int plen)
     return prefix_s;
 }
 
-static int
-get_route_offset(enum route_source source,
-                 bool override_connected)
-{
-    switch (source) {
-    case ROUTE_SOURCE_CONNECTED:
-    case ROUTE_SOURCE_IC_DYNAMIC:
-        return override_connected
-               ? ROUTE_PRIO_OFFSET_IC_LEARNED_CONNECTED_WITH_TABLEID
-               : ROUTE_PRIO_OFFSET_CONNECTED;
-
-    case ROUTE_SOURCE_STATIC:
-        return override_connected
-               ? ROUTE_PRIO_OFFSET_PRIORITY_STATIC
-               : ROUTE_PRIO_OFFSET_STATIC;
-
-    case ROUTE_SOURCE_NAT:
-    case ROUTE_SOURCE_LB:
-        /* Priority offset for forwarding routes installed by
-         * redistribute={lb,nat}. Placed above LEARNED so dynamically
-         * learned routes for the same prefix cannot displace the locally
-         * known nexthop, and below STATIC so operator-installed routes
-         * still win. */
-        return ROUTE_PRIO_OFFSET_REDISTRIBUTE;
-
-    case ROUTE_SOURCE_LEARNED:
-        return ROUTE_PRIO_OFFSET_LEARNED;
-
-    /* connected-as-host advertisements don't produce forwarding routes. */
-    case ROUTE_SOURCE_CONNECTED_AS_HOST:
-    default:
-        OVS_NOT_REACHED();
-    }
-}
-
 static uint16_t
 calc_priority(int plen,
               enum route_source source,
@@ -13041,12 +13005,9 @@ calc_priority(int plen,
               bool is_src_route,
               bool has_protocol_match)
 {
-    int priority = is_src_route ? 0 :
-                   get_route_offset(source, override_connected);
-
-    priority += (plen * ROUTE_PRIO_OFFSET_MULTIPLIER) + has_protocol_match;
-
-    return priority + ROUTE_PRIO_BASE_SHIFT;
+    return ovn_route_calc_priority(plen, (enum ovn_route_source) source,
+                                   override_connected, is_src_route,
+                                   has_protocol_match);
 }
 
 bool
