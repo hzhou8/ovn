@@ -106,7 +106,7 @@ build_ecmp_nexthop_table(
 
         /* This route has ecmp-symmetric-reply configured, it must be a
          * static route. */
-        ovs_assert(pr->source == ROUTE_SOURCE_STATIC);
+        ovs_assert(pr->source == OVN_ROUTE_SOURCE_STATIC);
 
         struct ds nexthop_str = DS_EMPTY_INITIALIZER;
         ipv6_format_mapped(pr->nexthop, &nexthop_str);

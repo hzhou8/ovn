@@ -215,8 +215,8 @@ parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
     struct parsed_route *pr =
         parsed_route_add(od, nexthop, &prefix, plen, false, lrp_addr_s,
                          out_port, 0, false, false, false,
-                         &ecmp_selection_fields, ROUTE_SOURCE_LEARNED, true,
-                         &route->header_, NULL, parsed_routes_out);
+                         &ecmp_selection_fields, OVN_ROUTE_SOURCE_LEARNED,
+                         true, &route->header_, NULL, parsed_routes_out);
     sset_destroy(&ecmp_selection_fields);
     return pr;
 }
@@ -248,7 +248,7 @@ static struct parsed_route *
 find_learned_route(const struct sbrec_learned_route *learned_route,
                    const struct hmap *routes)
 {
-    return parsed_route_lookup_by_source(ROUTE_SOURCE_LEARNED,
+    return parsed_route_lookup_by_source(OVN_ROUTE_SOURCE_LEARNED,
                                          &learned_route->header_, routes);
 }
 

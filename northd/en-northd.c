@@ -332,10 +332,10 @@ static_route_lookup_parsed(struct routes_data *routes_data,
 {
     struct hmap *routes = &routes_data->parsed_routes;
     struct parsed_route *pr = parsed_route_lookup_by_source(
-        ROUTE_SOURCE_STATIC, &sr->header_, routes);
+        OVN_ROUTE_SOURCE_STATIC, &sr->header_, routes);
     if (!pr) {
         pr = parsed_route_lookup_by_source(
-            ROUTE_SOURCE_IC_DYNAMIC, &sr->header_, routes);
+            OVN_ROUTE_SOURCE_IC_DYNAMIC, &sr->header_, routes);
     }
     return pr;
 }

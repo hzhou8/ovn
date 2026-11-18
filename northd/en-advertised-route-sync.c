@@ -40,7 +40,7 @@ struct ar_entry {
     const struct ovn_port *tracked_port; /* If set, the port whose chassis
                                           * advertises this route with a
                                           * higher priority. */
-    enum route_source source;
+    enum ovn_route_source source;
     /* A shared route with a non-LB contributor must remain unconditional. */
     bool has_non_lb_contributor;
     bool distributed_lb;
@@ -58,7 +58,7 @@ static struct ar_entry *
 ar_entry_add_nocopy(struct hmap *routes, const struct ovn_datapath *od,
                     const struct ovn_port *op, char *ip_prefix,
                     const struct ovn_port *tracked_port,
-                    enum route_source source)
+                    enum ovn_route_source source)
 {
     struct ar_entry *route_e = xzalloc(sizeof *route_e);
 
@@ -67,7 +67,7 @@ ar_entry_add_nocopy(struct hmap *routes, const struct ovn_datapath *od,
     route_e->ip_prefix = ip_prefix;
     route_e->tracked_port = tracked_port;
     route_e->source = source;
-    route_e->has_non_lb_contributor = source != ROUTE_SOURCE_LB;
+    route_e->has_non_lb_contributor = source != OVN_ROUTE_SOURCE_LB;
     sset_init(&route_e->health_checks);
     uint32_t hash = uuid_hash(&od->sdp->sb_dp->header_.uuid);
     hash = hash_string(op->sb->logical_port, hash);
@@ -86,7 +86,7 @@ static struct ar_entry *
 ar_entry_add(struct hmap *routes, const struct ovn_datapath *od,
              const struct ovn_port *op, const char *ip_prefix,
              const struct ovn_port *tracked_port,
-             enum route_source source)
+             enum ovn_route_source source)
 {
     return ar_entry_add_nocopy(routes, od, op, xstrdup(ip_prefix),
                                tracked_port, source);
@@ -165,7 +165,7 @@ ar_entry_sync_external_ids(const struct sbrec_advertised_route *sb_route,
     struct smap ids;
     smap_clone(&ids, &sb_route->external_ids);
 
-    bool lb_owned = route_e->source == ROUTE_SOURCE_LB &&
+    bool lb_owned = route_e->source == OVN_ROUTE_SOURCE_LB &&
                     !route_e->has_non_lb_contributor;
     if (lb_owned) {
         smap_replace(&ids, OVN_AR_SOURCE_ID, "lb");
@@ -273,7 +273,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
                               const struct ovn_port *advertising_op,
                               const struct ovn_port *tracked_port,
                               const char *ip_address,
-                              enum route_source source,
+                              enum ovn_route_source source,
                               const struct ovsdb_idl_row *source_hint)
 {
     if (!tracked_port || !tracked_port->nbrp) {
@@ -288,7 +288,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
         VLOG_WARN_RL(&rl, "Failed to parse IP address '%s' for %s "
                      "redistribute forwarding route on datapath %s",
                      ip_address,
-                     source == ROUTE_SOURCE_LB ? "LB" : "NAT",
+                     source == OVN_ROUTE_SOURCE_LB ? "LB" : "NAT",
                      advertising_od->nbr ? advertising_od->nbr->name
                                          : "<unknown>");
         return;
@@ -309,7 +309,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
                      "redistribute forwarding route (prefix %s)",
                      is_v6 ? "IPv6" : "IPv4",
                      tracked_port->key,
-                     source == ROUTE_SOURCE_LB ? "LB" : "NAT",
+                     source == OVN_ROUTE_SOURCE_LB ? "LB" : "NAT",
                      ip_address);
         return;
     }
@@ -403,7 +403,7 @@ build_nat_route_for_port(const struct ovn_port *advertising_op,
         if (!route_e) {
             ar_entry_add(routes, advertising_od, advertising_op,
                          nat->nb->external_ip, tracked_port,
-                         ROUTE_SOURCE_NAT);
+                         OVN_ROUTE_SOURCE_NAT);
         } else {
             route_e->has_non_lb_contributor = true;
         }
@@ -412,7 +412,7 @@ build_nat_route_for_port(const struct ovn_port *advertising_op,
             add_redistribute_parsed_route(parsed_routes_out, advertising_od,
                                           advertising_op, forwarding_port,
                                           nat->nb->external_ip,
-                                          ROUTE_SOURCE_NAT,
+                                          OVN_ROUTE_SOURCE_NAT,
                                           &nat->nb->header_);
         }
     }
@@ -558,7 +558,7 @@ build_lb_routes_for_lb(const struct ovn_port *advertising_op,
         if (parsed_routes_out) {
             add_redistribute_parsed_route(
                 parsed_routes_out, advertising_od, advertising_op,
-                fallback_tracked_port, vip->vip_str, ROUTE_SOURCE_LB,
+                fallback_tracked_port, vip->vip_str, OVN_ROUTE_SOURCE_LB,
                 &nbrec_lb->header_);
         }
 
@@ -569,7 +569,7 @@ build_lb_routes_for_lb(const struct ovn_port *advertising_op,
                                ? fallback_tracked_port->sb : NULL)) {
                 ar_entry_add(routes, advertising_od, advertising_op,
                              vip->vip_str, fallback_tracked_port,
-                             ROUTE_SOURCE_LB);
+                             OVN_ROUTE_SOURCE_LB);
             }
             continue;
         }
@@ -598,7 +598,7 @@ build_lb_routes_for_lb(const struct ovn_port *advertising_op,
             if (!route_e) {
                 route_e = ar_entry_add(routes, advertising_od,
                                        advertising_op, vip->vip_str,
-                                       backend_op, ROUTE_SOURCE_LB);
+                                       backend_op, OVN_ROUTE_SOURCE_LB);
             }
             route_e->distributed_lb = true;
             if (backend_nb->health_check) {
@@ -619,7 +619,7 @@ build_lb_routes_for_lb(const struct ovn_port *advertising_op,
             if (!route_e) {
                 route_e = ar_entry_add(routes, advertising_od, advertising_op,
                                        vip->vip_str, fallback_tracked_port,
-                                       ROUTE_SOURCE_LB);
+                                       OVN_ROUTE_SOURCE_LB);
             }
             route_e->distributed_lb = true;
         }
@@ -759,7 +759,7 @@ publish_lport_addresses(struct hmap *routes,
     for (size_t i = 0; i < addresses->n_ipv4_addrs; i++) {
         const struct ipv4_netaddr *addr = &addresses->ipv4_addrs[i];
         ar_entry_add(routes, od, logical_port, addr->addr_s,
-                     tracking_port, ROUTE_SOURCE_CONNECTED_AS_HOST);
+                     tracking_port, OVN_ROUTE_SOURCE_CONNECTED_AS_HOST);
     }
     for (size_t i = 0; i < addresses->n_ipv6_addrs; i++) {
         if (in6_is_lla(&addresses->ipv6_addrs[i].network)) {
@@ -767,7 +767,7 @@ publish_lport_addresses(struct hmap *routes,
         }
         const struct ipv6_netaddr *addr = &addresses->ipv6_addrs[i];
         ar_entry_add(routes, od, logical_port, addr->addr_s,
-                     tracking_port, ROUTE_SOURCE_CONNECTED_AS_HOST);
+                     tracking_port, OVN_ROUTE_SOURCE_CONNECTED_AS_HOST);
     }
 }
 
@@ -1104,7 +1104,7 @@ dynamic_routes_northd_change_handler(
 static bool
 should_advertise_route(const struct ovn_datapath *advertising_od,
                        const struct ovn_port *advertising_op,
-                       enum route_source source)
+                       enum ovn_route_source source)
 {
     if (!advertising_od->dynamic_routing) {
         return false;
@@ -1114,22 +1114,22 @@ should_advertise_route(const struct ovn_datapath *advertising_od,
         advertising_op->dynamic_routing_redistribute;
 
     switch (source) {
-    case ROUTE_SOURCE_CONNECTED:
+    case OVN_ROUTE_SOURCE_CONNECTED:
         /* The connected routes will be represented as host routes (/32 for
          * IPv4 and /128 for IPv6) when connected-as-host is configured. */
         return drr_mode_CONNECTED_is_set(drr) &&
                !drr_mode_CONNECTED_AS_HOST_is_set(drr);
-    case ROUTE_SOURCE_STATIC:
+    case OVN_ROUTE_SOURCE_STATIC:
         return drr_mode_STATIC_is_set(drr);
-    case ROUTE_SOURCE_NAT:
+    case OVN_ROUTE_SOURCE_NAT:
         return drr_mode_NAT_is_set(drr);
-    case ROUTE_SOURCE_LB:
+    case OVN_ROUTE_SOURCE_LB:
         return drr_mode_LB_is_set(drr);
-    case ROUTE_SOURCE_CONNECTED_AS_HOST:
+    case OVN_ROUTE_SOURCE_CONNECTED_AS_HOST:
         return drr_mode_CONNECTED_AS_HOST_is_set(drr);
-    case ROUTE_SOURCE_IC_DYNAMIC:
+    case OVN_ROUTE_SOURCE_IC_DYNAMIC:
         return drr_mode_IC_DYNAMIC_is_set(drr);
-    case ROUTE_SOURCE_LEARNED:
+    case OVN_ROUTE_SOURCE_LEARNED:
         OVS_NOT_REACHED();
     default:
         OVS_NOT_REACHED();

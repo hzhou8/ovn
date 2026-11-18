@@ -40,6 +40,7 @@
 #include "lib/ovn-nb-idl.h"
 #include "lib/ovn-sb-idl.h"
 #include "lib/ovn-util.h"
+#include "lib/ovn-route-prio.h"
 #include "lib/lb.h"
 #include "lflow-mgr.h"
 #include "memory.h"
@@ -393,16 +394,6 @@ static const char *reg_ct_state[] = {
  *     dynamic-routing-redistribute={lb,nat}.
  *  6. routes learned from the outside via ovn-controller (e.g. bgp)
  *  7. (lowest priority) src-ip routes */
-#define ROUTE_PRIO_OFFSET_MULTIPLIER 12
-#define ROUTE_PRIO_OFFSET_PRIORITY_STATIC 10
-#define ROUTE_PRIO_OFFSET_IC_LEARNED_CONNECTED_WITH_TABLEID 8
-#define ROUTE_PRIO_OFFSET_CONNECTED 6
-#define ROUTE_PRIO_OFFSET_STATIC 4
-#define ROUTE_PRIO_OFFSET_REDISTRIBUTE 3
-#define ROUTE_PRIO_OFFSET_LEARNED 2
-
-#define ROUTE_PRIO_BASE_SHIFT ((MAX_PREFIX_LEN + 1) * \
-                              ROUTE_PRIO_OFFSET_MULTIPLIER)
 
 /* ovn_stages used by northd for logical switches and logical routers.
  * The first three components are combined to form the constant stage's
@@ -450,6 +441,14 @@ BUILD_ASSERT_DECL(
 BUILD_ASSERT_DECL(
     LOG_PIPELINE_EGRESS_LEN == SWITCH_OUT_N_STAGES ||
     LOG_PIPELINE_EGRESS_LEN == ROUTER_OUT_N_STAGES);
+
+/* ovn-controller uses the table numbers from ovn-route-prio.h to program
+ * flows into these stages; fail at startup if northd's stage list drifts. */
+OVS_CONSTRUCTOR(route_learned_table_ids_assert) {
+    ovs_assert(T_ROUTER_IN_IP_ROUTING.table == OVN_LR_IN_IP_ROUTING_TABLE);
+    ovs_assert(T_ROUTER_IN_IP_ROUTING_ECMP.table ==
+               OVN_LR_IN_IP_ROUTING_ECMP_TABLE);
+}
 
 bool
 ovn_stage_equal(const struct ovn_stage *a, const struct ovn_stage *b)
@@ -12710,7 +12709,7 @@ parsed_route_init(const struct ovn_datapath *od,
                   bool ecmp_symmetric_reply,
                   bool override_connected,
                   const struct sset *ecmp_selection_fields,
-                  enum route_source source,
+                  enum ovn_route_source source,
                   bool dynamic_routing_advertise,
                   const struct ovn_port *tracked_port,
                   const struct ovsdb_idl_row *source_hint)
@@ -12766,7 +12765,7 @@ parsed_route_clone(const struct parsed_route *pr)
 /* Searches for a parsed_route in a hmap based on source and
  * source_hint. */
 struct parsed_route *
-parsed_route_lookup_by_source(enum route_source source,
+parsed_route_lookup_by_source(enum ovn_route_source source,
                               const struct ovsdb_idl_row *source_hint,
                               const struct hmap *routes)
 {
@@ -12818,7 +12817,7 @@ parsed_route_add(const struct ovn_datapath *od,
                  bool ecmp_symmetric_reply,
                  bool override_connected,
                  const struct sset *ecmp_selection_fields,
-                 enum route_source source,
+                 enum ovn_route_source source,
                  bool dynamic_routing_advertise,
                  const struct ovsdb_idl_row *source_hint,
                  const struct ovn_port *tracked_port,
@@ -12930,13 +12929,13 @@ parsed_routes_add_static(const struct ovn_datapath *od,
                                             ROUTE_OVERRIDE_CONNECTED, false);
 
     const char *origin = smap_get_def(&route->options, "origin", "");
-    enum route_source source;
+    enum ovn_route_source source;
     if (!strcmp(origin, ROUTE_ORIGIN_CONNECTED)) {
-        source = ROUTE_SOURCE_CONNECTED;
+        source = OVN_ROUTE_SOURCE_CONNECTED;
     } else if (!strcmp(origin, ROUTE_ORIGIN_CONNECTED_DYNAMIC)) {
-        source = ROUTE_SOURCE_IC_DYNAMIC;
+        source = OVN_ROUTE_SOURCE_IC_DYNAMIC;
     } else {
-        source = ROUTE_SOURCE_STATIC;
+        source = OVN_ROUTE_SOURCE_STATIC;
     }
 
     bool dynamic_routing_advertise = smap_get_bool(&route->options,
@@ -12967,7 +12966,7 @@ parsed_routes_add_connected(const struct ovn_datapath *od,
         in6_addr_set_mapped_ipv4(&prefix, addr->network);
         parsed_route_add(od, NULL, &prefix, addr->plen,
                          false, addr->addr_s, op, 0, false, false,
-                         false, NULL, ROUTE_SOURCE_CONNECTED,
+                         false, NULL, OVN_ROUTE_SOURCE_CONNECTED,
                          true, &op->nbrp->header_, NULL, routes);
     }
 
@@ -12976,7 +12975,7 @@ parsed_routes_add_connected(const struct ovn_datapath *od,
 
         parsed_route_add(od, NULL, &addr->network, addr->plen, false,
                          addr->addr_s, op, 0, false, false, false,
-                         NULL, ROUTE_SOURCE_CONNECTED, true,
+                         NULL, OVN_ROUTE_SOURCE_CONNECTED, true,
                          &op->nbrp->header_, NULL, routes);
     }
 }
@@ -13013,56 +13012,6 @@ build_route_prefix_s(const struct in6_addr *prefix, unsigned int plen)
         inet_ntop(AF_INET6, &network, prefix_s, INET6_ADDRSTRLEN);
     }
     return prefix_s;
-}
-
-static int
-get_route_offset(enum route_source source,
-                 bool override_connected)
-{
-    switch (source) {
-    case ROUTE_SOURCE_CONNECTED:
-    case ROUTE_SOURCE_IC_DYNAMIC:
-        return override_connected
-               ? ROUTE_PRIO_OFFSET_IC_LEARNED_CONNECTED_WITH_TABLEID
-               : ROUTE_PRIO_OFFSET_CONNECTED;
-
-    case ROUTE_SOURCE_STATIC:
-        return override_connected
-               ? ROUTE_PRIO_OFFSET_PRIORITY_STATIC
-               : ROUTE_PRIO_OFFSET_STATIC;
-
-    case ROUTE_SOURCE_NAT:
-    case ROUTE_SOURCE_LB:
-        /* Priority offset for forwarding routes installed by
-         * redistribute={lb,nat}. Placed above LEARNED so dynamically
-         * learned routes for the same prefix cannot displace the locally
-         * known nexthop, and below STATIC so operator-installed routes
-         * still win. */
-        return ROUTE_PRIO_OFFSET_REDISTRIBUTE;
-
-    case ROUTE_SOURCE_LEARNED:
-        return ROUTE_PRIO_OFFSET_LEARNED;
-
-    /* connected-as-host advertisements don't produce forwarding routes. */
-    case ROUTE_SOURCE_CONNECTED_AS_HOST:
-    default:
-        OVS_NOT_REACHED();
-    }
-}
-
-static uint16_t
-calc_priority(int plen,
-              enum route_source source,
-              bool override_connected,
-              bool is_src_route,
-              bool has_protocol_match)
-{
-    int priority = is_src_route ? 0 :
-                   get_route_offset(source, override_connected);
-
-    priority += (plen * ROUTE_PRIO_OFFSET_MULTIPLIER) + has_protocol_match;
-
-    return priority + ROUTE_PRIO_BASE_SHIFT;
 }
 
 bool
@@ -13257,8 +13206,8 @@ build_ecmp_route_flow(struct lflow_table *lflows,
 
     char *prefix_s = build_route_prefix_s(&eg->prefix, eg->plen);
 
-    if (eg->route_table_id || eg->source == ROUTE_SOURCE_STATIC
-        || eg->source == ROUTE_SOURCE_LEARNED) {
+    if (eg->route_table_id || eg->source == OVN_ROUTE_SOURCE_STATIC
+        || eg->source == OVN_ROUTE_SOURCE_LEARNED) {
         ds_put_format(&route_match, "%s == %d && ", REG_ROUTE_TABLE_ID,
                       eg->route_table_id);
     }
@@ -13268,8 +13217,8 @@ build_ecmp_route_flow(struct lflow_table *lflows,
                   eg->is_src_route ? "src" : "dst",
                   prefix_s, eg->plen);
 
-    priority = calc_priority(eg->plen, eg->source, false,
-                             eg->is_src_route, protocol != NULL);
+    priority = ovn_route_calc_priority(eg->plen, eg->source, false,
+                                       eg->is_src_route, protocol != NULL);
     free(prefix_s);
 
     struct ds actions = DS_EMPTY_INITIALIZER;
@@ -13397,13 +13346,14 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
           bool is_src_route, const uint32_t rtb_id,
           const struct sset *bfd_ports,
           const struct ovsdb_idl_row *stage_hint, bool is_discard_route,
-          enum route_source source, struct lflow_ref *lflow_ref,
+          enum ovn_route_source source, struct lflow_ref *lflow_ref,
           bool is_ipv4_prefix, bool is_ipv4_nexthop,
           bool override_connected)
 {
     struct ds match = DS_EMPTY_INITIALIZER;
-    uint16_t priority = calc_priority(plen, source, override_connected,
-                                      is_src_route, false);
+    uint16_t priority = ovn_route_calc_priority(plen, source,
+                                                override_connected,
+                                                is_src_route, false);
     const struct ovn_port *op_inport = NULL;
 
     /* IPv6 link-local addresses must be scoped to the local router port. */
@@ -13422,8 +13372,8 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
     if (op_inport) {
         ds_put_format(&match, "inport == %s && ", op_inport->json_key);
     }
-    if (rtb_id || source == ROUTE_SOURCE_STATIC ||
-        source == ROUTE_SOURCE_LEARNED) {
+    if (rtb_id || source == OVN_ROUTE_SOURCE_STATIC ||
+        source == OVN_ROUTE_SOURCE_LEARNED) {
         ds_put_format(&match, "%s == %d && ", REG_ROUTE_TABLE_ID, rtb_id);
     }
 
@@ -19338,7 +19288,7 @@ build_routable_flows_for_router_port(
                               laddrs->ipv4_addrs[k].network_s,
                               laddrs->ipv4_addrs[k].plen, NULL, false, 0,
                               bfd_ports, &router_port->nbrp->header_,
-                              false, ROUTE_SOURCE_CONNECTED,
+                              false, OVN_ROUTE_SOURCE_CONNECTED,
                               lrp->stateful_lflow_ref,
                               true, is_ipv4_nexthop ? true : false, false);
                 }

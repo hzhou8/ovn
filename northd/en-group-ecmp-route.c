@@ -193,14 +193,14 @@ unique_routes_destroy(struct hmap *unique_routes)
  * typically prevent such overlap.  Without this guard, one route
  * would silently win and traffic to the other service would be
  * black-holed. */
-static enum route_source
-ecmp_group_source_class(enum route_source source)
+static enum ovn_route_source
+ecmp_group_source_class(enum ovn_route_source source)
 {
-    return source == ROUTE_SOURCE_LB ? ROUTE_SOURCE_NAT : source;
+    return source == OVN_ROUTE_SOURCE_LB ? OVN_ROUTE_SOURCE_NAT : source;
 }
 
 static bool
-route_sources_ecmp_compatible(enum route_source a, enum route_source b)
+route_sources_ecmp_compatible(enum ovn_route_source a, enum ovn_route_source b)
 {
     return ecmp_group_source_class(a) == ecmp_group_source_class(b);
 }
@@ -606,7 +606,7 @@ ecmp_group_has_symmetric_reply(struct ecmp_groups_node *eg)
 static void
 add_route(struct group_ecmp_datapath *gn, const struct parsed_route *pr)
 {
-    if (pr->source == ROUTE_SOURCE_CONNECTED) {
+    if (pr->source == OVN_ROUTE_SOURCE_CONNECTED) {
         unique_routes_add(gn, pr);
         return;
     }
@@ -712,7 +712,7 @@ handle_deleted_route(struct group_ecmp_route_data *data,
     const struct parsed_route *existing = unique_routes_remove(node, pr);
     if (!existing) {
         /* The route must be part of an ecmp group. */
-        if (pr->source == ROUTE_SOURCE_CONNECTED) {
+        if (pr->source == OVN_ROUTE_SOURCE_CONNECTED) {
             /* Connected routes are never part of an ecmp group.
              * We should recompute. */
             return false;

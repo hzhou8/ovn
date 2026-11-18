@@ -16,6 +16,7 @@
 
 #include "ovsdb-idl.h"
 
+#include "lib/ovn-route-prio.h"
 #include "lib/ovn-sb-idl.h"
 #include "lib/ovn-util.h"
 #include "lib/ovs-atomic.h"
@@ -821,27 +822,10 @@ struct ovn_port {
     struct lflow_ref *stateful_lflow_ref;
 };
 
-enum route_source {
-    /* The route is directly connected to the logical router. */
-    ROUTE_SOURCE_CONNECTED,
-    /* The route is derived from a northbound static route entry. */
-    ROUTE_SOURCE_STATIC,
-    /* The route is dynamically learned by an ovn-controller. */
-    ROUTE_SOURCE_LEARNED,
-    /* The route is derived from a NAT's external IP. */
-    ROUTE_SOURCE_NAT,
-    /* The route is derived from a LB's VIP. */
-    ROUTE_SOURCE_LB,
-    /* The route is derived from out_port of connected logical router. */
-    ROUTE_SOURCE_CONNECTED_AS_HOST,
-    /* The route is derived from an ovn-controller and advertised to IC. */
-    ROUTE_SOURCE_IC_DYNAMIC,
-};
-
 struct parsed_route {
     struct hmap_node key_node;
     struct in6_addr prefix;
-    struct in6_addr *nexthop; /* NULL for ROUTE_SOURCE_CONNECTED */
+    struct in6_addr *nexthop; /* NULL for OVN_ROUTE_SOURCE_CONNECTED */
     unsigned int plen;
     uint32_t route_table_id;
     uint32_t hash;
@@ -851,7 +835,7 @@ struct parsed_route {
     bool is_discard_route;
     const struct ovn_datapath *od;
     struct sset ecmp_selection_fields;
-    enum route_source source;
+    enum ovn_route_source source;
     const struct ovsdb_idl_row *source_hint;
     char *lrp_addr_s;
     const struct ovn_port *out_port;
@@ -863,7 +847,7 @@ struct parsed_route *parsed_route_clone(const struct parsed_route *);
 struct parsed_route *parsed_route_lookup(struct hmap *routes, size_t hash,
                                          struct parsed_route *new_pr);
 struct parsed_route *parsed_route_lookup_by_source(
-    enum route_source source, const struct ovsdb_idl_row *source_hint,
+    enum ovn_route_source source, const struct ovsdb_idl_row *source_hint,
     const struct hmap *routes);
 size_t parsed_route_hash(const struct parsed_route *);
 void parsed_route_free(struct parsed_route *);
@@ -881,7 +865,7 @@ struct parsed_route *parsed_route_add(
     bool ecmp_symmetric_reply,
     bool override_connected,
     const struct sset *ecmp_selection_fields,
-    enum route_source source,
+    enum ovn_route_source source,
     bool dynamic_routing_advertise,
     const struct ovsdb_idl_row *source_hint,
     const struct ovn_port *tracked_port,
