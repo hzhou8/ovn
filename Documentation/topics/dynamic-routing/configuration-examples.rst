@@ -299,6 +299,12 @@ Check for learned routes from external peers::
 
     $ ovn-sbctl list Learned_Route
 
+The routes learned by a gateway router are only in the ``Learned_Route``
+table if the router is connected to a transit switch.  List the routes
+learned on a chassis with::
+
+    $ ovn-appctl -t ovn-controller route/learned-list
+
 Checking the VRF and Kernel Routes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

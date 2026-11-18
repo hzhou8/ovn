@@ -72,7 +72,6 @@ ovn_route_msg_clone(const struct ovn_route_msg *msg)
 struct route_exchange_ctx_in {
     struct ovsdb_idl_txn *ovnsb_idl_txn;
     struct ovsdb_idl_index *sbrec_port_binding_by_name;
-    struct ovsdb_idl_index *sbrec_learned_route_by_datapath;
     const struct sbrec_chassis *chassis;
 
     /* Contains struct advertise_datapath_entry */
@@ -86,6 +85,8 @@ struct route_exchange_ctx_in {
 
 struct route_exchange_ctx_out {
     struct vector *route_table_watches;
+    /* Set when a route update could not be written because SB is read-only.
+     * Learned routes are installed in memory, so this stays false for them. */
     bool sb_changes_pending;
 };
 

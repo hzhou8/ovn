@@ -3,9 +3,11 @@ AT_BANNER([dynamic routing performance tests])
 # ===========================================================================
 # Cost of distributing dynamically learned routes through the Southbound DB.
 #
-# ovn-controller writes every route it learns from a VRF to SB Learned_Route.
-# ovn-northd translates each row into logical flows and every chassis on which
-# the router is local installs them.
+# ovn-controller writes every route that a distributed router learns from a
+# VRF to SB Learned_Route.  ovn-northd translates each row into logical flows
+# and every chassis on which the router is local installs them.  (Routes
+# learned by a gateway router are installed on its chassis only, without any
+# of this work.)
 #
 # The rows are created the way ovn-controller on chassis "gw" would create
 # them.  "gw" is not running, so the ovn-controllers of the test leave the

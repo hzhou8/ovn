@@ -94,6 +94,7 @@
 #include "acl-ids.h"
 #include "route.h"
 #include "route-exchange.h"
+#include "route-learned.h"
 #include "route-table.h"
 #include "garp_rarp.h"
 #include "ha-chassis.h"
@@ -282,12 +283,11 @@ update_sb_monitors(struct ovsdb_idl *ovnsb_idl,
      * avoid the unnecessarily extra wake-ups of ovn-controller. */
     ovsdb_idl_condition_add_clause_true(&ldpg);
 
-    /* Always monitor all learned routes. Otherwise, when we have a new local
-     * datapath we directly try to learn routes from the vrf (if it exists).
-     * If we then do not know all learned routes of this datapath we can get
-     * duplicates.
-     * XXX: This should be optimized, e.g. if we find a way to defer to learn
-     * routes until db conditions are updated. */
+    /* Always monitor all learned routes.  The ones of a newly bound port must
+     * be known before we write rows for it, otherwise we could add
+     * duplicates or miss the rows an older ovn-controller wrote for it.
+     * Deferring the writes until the db conditions are updated would allow
+     * monitoring only the local ones. */
     ovsdb_idl_condition_add_clause_true(&lr);
 
     if (monitor_all) {
@@ -4403,8 +4403,21 @@ en_lflow_output_run(struct engine_node *node, void *data)
     struct lflow_ctx_out l_ctx_out;
     init_lflow_ctx(node, fo, &l_ctx_in, &l_ctx_out);
     lflow_run(&l_ctx_in, &l_ctx_out);
+    route_learned_of_run(lflow_table, group_table, true);
 
     return EN_UPDATED;
+}
+
+static enum engine_input_handler_result
+lflow_output_route_exchange_handler(struct engine_node *node OVS_UNUSED,
+                                    void *data)
+{
+    struct ed_type_lflow_output *fo = data;
+
+    if (!route_learned_of_run(&fo->flow_table, fo->group_table, false)) {
+        return EN_HANDLED_UNCHANGED;
+    }
+    return EN_HANDLED_UPDATED;
 }
 
 static enum engine_input_handler_result
@@ -6009,8 +6022,8 @@ static void nexthop_exchange_update(struct ed_type_nexthop_exchange *,
 struct ed_type_route_exchange {
     /* We need the idl to check if the Learned_Route table exists. */
     struct ovsdb_idl *sb_idl;
-    /* Set to true when SB is readonly and we have routes that need
-     * to be inserted into SB. */
+    /* Set to true when SB is readonly and there are Learned_Route rows
+     * of this chassis left to delete. */
     bool sb_changes_pending;
     /* What the last run learned from the kernel routing tables. */
     struct route_exchange_state *state;
@@ -6056,8 +6069,6 @@ route_exchange_ctx_init(struct engine_node *node,
 
     *r_ctx_in = (struct route_exchange_ctx_in) {
         .ovnsb_idl_txn = engine_get_context()->ovnsb_idl_txn,
-        .sbrec_learned_route_by_datapath = engine_ovsdb_node_get_index(
-            engine_get_input("SB_learned_route", node), "datapath"),
         .sbrec_port_binding_by_name = engine_ovsdb_node_get_index(
             engine_get_input("SB_port_binding", node), "name"),
         .chassis = chassis,
@@ -6067,6 +6078,35 @@ route_exchange_ctx_init(struct engine_node *node,
     *r_ctx_out = (struct route_exchange_ctx_out) {
         .sb_changes_pending = false,
     };
+}
+
+static void
+route_exchange_sb_sync(struct ed_type_route_exchange *re,
+                       struct engine_node *node,
+                       const struct route_exchange_ctx_in *r_ctx_in)
+{
+    /* Until the first kernel sync the learned routes are not known, and
+     * syncing would delete the rows written before a restart.  Without
+     * route-exchange datapaths no routes are learned here at all. */
+    if (!re->initial_routes_loaded) {
+        struct ed_type_route *route_data =
+            engine_get_input_data("route", node);
+        const struct controller_engine_ctx *ctrl_ctx =
+            engine_get_context()->client_ctx;
+        if (!ctrl_ctx->sb_all_data_loaded
+            || !hmap_is_empty(&route_data->announce_routes)) {
+            return;
+        }
+    }
+
+    const struct sbrec_learned_route_table *sb_learned_route_table =
+        EN_OVSDB_GET(engine_get_input("SB_learned_route", node));
+
+    if (!route_learned_sb_sync(r_ctx_in->ovnsb_idl_txn,
+                               sb_learned_route_table, r_ctx_in->chassis,
+                               r_ctx_in->sbrec_port_binding_by_name)) {
+        re->sb_changes_pending = true;
+    }
 }
 
 static bool
@@ -6104,6 +6144,10 @@ route_exchange_sync(struct engine_node *node,
 {
     bool ready = route_exchange_ready(node, re);
 
+    struct route_exchange_ctx_in r_ctx_in;
+    struct route_exchange_ctx_out r_ctx_out;
+    route_exchange_ctx_init(node, &r_ctx_in, &r_ctx_out);
+
     if (re->initial_routes_loaded && !ready) {
         /* The set of local route-exchange datapaths changed or the SB
          * connection reset; defer the destructive sync again until the new
@@ -6115,6 +6159,8 @@ route_exchange_sync(struct engine_node *node,
     }
     if (!re->initial_routes_loaded) {
         if (!ready) {
+            re->sb_changes_pending = false;
+            route_exchange_sb_sync(re, node, &r_ctx_in);
             return false;   /* still loading; kernel untouched */
         }
         re->initial_routes_loaded = true;
@@ -6143,15 +6189,13 @@ route_exchange_sync(struct engine_node *node,
     nexthop_exchange_update(nhe_data, NEXTHOP_EXCHANGE_USER_ROUTE,
                             !hmap_is_empty(&route_data->announce_routes));
 
-    struct route_exchange_ctx_in r_ctx_in;
-    struct route_exchange_ctx_out r_ctx_out;
-    route_exchange_ctx_init(node, &r_ctx_in, &r_ctx_out);
     r_ctx_out.route_table_watches = &rt_notify->watches;
 
     route_exchange_run(re->state, &r_ctx_in, &r_ctx_out);
     route_table_notify_update(&rt_notify->watches);
 
     re->sb_changes_pending = r_ctx_out.sb_changes_pending;
+    route_exchange_sb_sync(re, node, &r_ctx_in);
     return true;
 }
 
@@ -6206,6 +6250,7 @@ route_exchange_route_table_handler(struct engine_node *node, void *data)
     }
 
     re->sb_changes_pending |= r_ctx_out.sb_changes_pending;
+    route_exchange_sb_sync(re, node, &r_ctx_in);
 
     return EN_HANDLED_UPDATED;
 }
@@ -6238,8 +6283,26 @@ route_exchange_nexthop_handler(struct engine_node *node, void *data)
     }
 
     re->sb_changes_pending |= r_ctx_out.sb_changes_pending;
+    route_exchange_sb_sync(re, node, &r_ctx_in);
 
     return EN_HANDLED_UPDATED;
+}
+
+static enum engine_input_handler_result
+route_exchange_sb_learned_route_handler(struct engine_node *node, void *data)
+{
+    struct ed_type_route_exchange *re = data;
+
+    if (!sbrec_server_has_learned_route_table(re->sb_idl)) {
+        return EN_HANDLED_UNCHANGED;
+    }
+
+    struct route_exchange_ctx_in r_ctx_in;
+    struct route_exchange_ctx_out r_ctx_out;
+    route_exchange_ctx_init(node, &r_ctx_in, &r_ctx_out);
+    route_exchange_sb_sync(re, node, &r_ctx_in);
+
+    return EN_HANDLED_UNCHANGED;
 }
 
 /* Change handler shared by the 'sb_ro' and 'sb_cond_seqno' inputs. */
@@ -7886,7 +7949,7 @@ inc_proc_ovn_controller_init(
     engine_add_input(&en_route_exchange, &en_sb_chassis, NULL);
     engine_add_input(&en_route_exchange, &en_route, NULL);
     engine_add_input(&en_route_exchange, &en_sb_learned_route,
-                     engine_noop_handler);
+                     route_exchange_sb_learned_route_handler);
     engine_add_input(&en_route_exchange, &en_sb_port_binding,
                      engine_noop_handler);
     engine_add_input(&en_route_exchange, &en_route_table_notify,
@@ -8028,6 +8091,8 @@ inc_proc_ovn_controller_init(
                      lflow_output_sb_fdb_handler);
     engine_add_input(&en_lflow_output, &en_sb_meter,
                      lflow_output_sb_meter_handler);
+    engine_add_input(&en_lflow_output, &en_route_exchange,
+                     lflow_output_route_exchange_handler);
 
     engine_add_input(&en_ct_zones, &en_ovs_open_vswitch, NULL);
     engine_add_input(&en_ct_zones, &en_ovs_bridge, NULL);
@@ -8255,11 +8320,6 @@ inc_proc_ovn_controller_init(
     engine_ovsdb_node_add_index(&en_sb_chassis_template_var, "chassis",
                                 sbrec_chassis_template_var_index_by_chassis);
 
-    struct ovsdb_idl_index *sbrec_learned_route_index_by_datapath
-        = ovsdb_idl_index_create1(sb_idl_loop->idl,
-                                  &sbrec_learned_route_col_datapath);
-    engine_ovsdb_node_add_index(&en_sb_learned_route, "datapath",
-                                sbrec_learned_route_index_by_datapath);
     struct ovsdb_idl_index *sbrec_advertised_mac_binding_index_by_dp
         = ovsdb_idl_index_create1(sb_idl_loop->idl,
                                   &sbrec_advertised_mac_binding_col_datapath);
@@ -8507,8 +8567,6 @@ main(int argc, char *argv[])
     ovsdb_idl_omit(ovnsb_idl_loop.idl,
                    &sbrec_ha_chassis_group_col_external_ids);
     ovsdb_idl_omit(ovnsb_idl_loop.idl,
-                   &sbrec_learned_route_col_external_ids);
-    ovsdb_idl_omit(ovnsb_idl_loop.idl,
                    &sbrec_advertised_mac_binding_col_external_ids);
 
     /* We don't want to monitor Connection table at all. So omit all the
@@ -8616,6 +8674,9 @@ main(int argc, char *argv[])
     unixctl_command_register("evpn/vtep-arp-list", "", 0, 0,
                              evpn_arp_list,
                              &earp_data->arps);
+
+    unixctl_command_register("route/learned-list", "", 0, 0,
+                             route_learned_list, NULL);
 
     struct pending_pkt pending_pkt = { .conn = NULL };
     unixctl_command_register("inject-pkt", "MICROFLOW", 1, 1, inject_pkt,
@@ -9467,6 +9528,7 @@ loop_done:
     ovsrcu_exit();
     dns_resolve_destroy();
     route_exchange_destroy();
+    route_learned_destroy();
     ovn_netlink_notifiers_destroy();
 
     exit(retval);
