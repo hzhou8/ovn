@@ -685,6 +685,7 @@ route_run(struct route_ctx_in *r_ctx_in,
                 ad = advertised_datapath_alloc(ld->datapath);
             }
 
+            ad->gateway_router |= !strcmp(local_peer->type, "l3gateway");
             ad->maintain_vrf |=
                 smap_get_bool(&repb->options,
                               "dynamic-routing-maintain-vrf",
@@ -721,6 +722,16 @@ route_run(struct route_ctx_in *r_ctx_in,
                     if (!node->value) {
                         smap_remove_node(&ad->bound_ports, node);
                     }
+                }
+            }
+
+            VECTOR_FOR_EACH_PTR (&ld->peer_ports, peers) {
+                const struct sbrec_port_binding *remote = peers->remote;
+                if (remote && remote->datapath &&
+                    smap_get(&remote->datapath->external_ids,
+                             "interconn-ts")) {
+                    ad->interconnected = true;
+                    break;
                 }
             }
 

@@ -900,8 +900,12 @@
         <ref table="Learned_Route" column="datapath" db="OVN_Southbound"/>,
         <ref table="Learned_Route" column="logical_port"
         db="OVN_Southbound"/>, <ref table="Learned_Route" column="ip_prefix"
-        db="OVN_Southbound"/>, and <ref table="Learned_Route" column="nexthop"
-        db="OVN_Southbound"/> columns.
+        db="OVN_Southbound"/>, <ref table="Learned_Route" column="nexthop"
+        db="OVN_Southbound"/>, and <ref table="Learned_Route"
+        column="external_ids" db="OVN_Southbound"/> columns.  It installs
+        the routes of gateway routers as OpenFlow on the local chassis
+        itself, and writes rows for them only if the router is connected to
+        a transit switch.
       </dd>
     </dl>
 

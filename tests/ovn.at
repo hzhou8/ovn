@@ -48621,14 +48621,9 @@ ovs-vsctl -- add-port br-int vif1 -- \
 
 wait_for_ports_up
 
-# Add a learnt route manually
-dp_uuid=$(fetch_column datapath _uuid external_ids:name=lr0)
-lrp_uuid=$(fetch_column port_binding _uuid logical_port=lr0-public)
-
-check_uuid ovn-sbctl create learned_route datapath=$dp_uuid logical_port=$lrp_uuid \
-ip_prefix=0.0.0.0/0 nexthop='"fe80::42:ff:fe00:1ff"'
-
-check ovn-nbctl --wait=hv sync
+# Add an IPv4 default route with an IPv6 link-local nexthop out lr0-public.
+check ovn-nbctl --wait=hv lr-route-add lr0 0.0.0.0/0 \
+    fe80::42:ff:fe00:1ff lr0-public
 
 # Send an IPv4 packet from sw0-port1 destined to outside
 packet=$(fmt_pkt "Ether(dst='00:00:00:00:ff:01', src='50:54:00:00:00:01')/ \
@@ -48880,6 +48875,57 @@ AT_CHECK([ovs-vsctl show | grep -c patch-br-int-to-ln1], [1], [0
 ])
 AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
     | grep in_port=$ofport], [1], [])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - delete Learned_Route rows of older versions])
+AT_KEYWORDS([dynamic-routing learned-route])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 sw0-port1
+check ovn-nbctl lsp-add sw0 sw0-port2
+check as hv1 ovs-vsctl add-port br-int vif1 -- \
+    set Interface vif1 external_ids:iface-id=sw0-port1
+wait_for_ports_up sw0-port1
+check ovn-nbctl --wait=hv sync
+
+# ovn-northd deletes Learned_Route rows that are not on a dynamic-routing
+# router port.  Pause it so that only ovn-controller touches the rows below.
+check as northd ovn-appctl -t ovn-northd pause
+
+dp=$(fetch_column datapath_binding _uuid external_ids:name=sw0)
+local_pb=$(fetch_column port_binding _uuid logical_port=sw0-port1)
+remote_pb=$(fetch_column port_binding _uuid logical_port=sw0-port2)
+
+# Rows that an older ovn-controller wrote for a port bound to hv1 are
+# deleted.  Rows of ports that are not bound to hv1 are left alone.
+check_uuid ovn-sbctl create Learned_Route datapath=$dp \
+    logical_port=$remote_pb ip_prefix=10.0.1.0/24 nexthop=192.168.1.1
+check_uuid ovn-sbctl create Learned_Route datapath=$dp \
+    logical_port=$local_pb ip_prefix=10.0.0.0/24 nexthop=192.168.1.1
+wait_row_count Learned_Route 0 logical_port=$local_pb
+check_row_count Learned_Route 1 logical_port=$remote_pb
+
+# Rows that are already there when ovn-controller starts are deleted too.
+as hv1
+OVS_APP_EXIT_AND_WAIT([ovn-controller])
+check_uuid ovn-sbctl create Learned_Route datapath=$dp \
+    logical_port=$local_pb ip_prefix=10.0.2.0/24 nexthop=192.168.1.1
+start_daemon ovn-controller --enable-dummy-vif-plug
+wait_row_count Learned_Route 0 logical_port=$local_pb
+check_row_count Learned_Route 1 logical_port=$remote_pb
+
+check as northd ovn-appctl -t ovn-northd resume
 
 OVN_CLEANUP([hv1])
 AT_CLEANUP

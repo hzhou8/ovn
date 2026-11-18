@@ -24,8 +24,21 @@ route_learned_sync(const struct vector *learned_routes OVS_UNUSED,
                    const struct sbrec_datapath_binding *datapath OVS_UNUSED,
                    const struct smap *bound_ports OVS_UNUSED,
                    struct ovsdb_idl_index *sbrec_port_binding_by_name
-                   OVS_UNUSED)
+                   OVS_UNUSED,
+                   bool chassis_local OVS_UNUSED,
+                   bool sb_sync OVS_UNUSED)
 {
+}
+
+bool
+route_learned_sb_sync(struct ovsdb_idl_txn *ovnsb_idl_txn OVS_UNUSED,
+                      const struct sbrec_learned_route_table *table
+                      OVS_UNUSED,
+                      const struct sbrec_chassis *chassis OVS_UNUSED,
+                      struct ovsdb_idl_index *sbrec_port_binding_by_name
+                      OVS_UNUSED)
+{
+    return true;
 }
 
 void

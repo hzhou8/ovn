@@ -261,7 +261,10 @@ new routes via Netlink (filtering out routes it installed itself using the
 ``RTPROT_OVN`` protocol marker) and creates corresponding
 ``Learned_Route`` records in the SB database.  ``ovn-northd`` then
 generates logical flows in the IP routing pipeline stage to implement
-forwarding for these learned routes.
+forwarding for these learned routes.  For a gateway router, whose traffic
+is all routed on its chassis, ``ovn-controller`` installs the learned
+routes as OpenFlow on that chassis itself instead (see
+`IP Route Learning`_).
 
 IP Route Advertisement
 ----------------------
@@ -395,7 +398,8 @@ notification was missed.  The following filtering rules apply:
 
 For each qualifying route, ``ovn-controller`` creates a ``Learned_Route``
 record in the Southbound database containing the datapath, logical port,
-IP prefix, and nexthop.
+IP prefix, and nexthop.  Gateway routers are an exception, see
+`Learned Routes of Gateway Routers`_.
 
 Routes that reference a next hop indirectly are also supported.  Modern
 routing daemons frequently install routes that point at a *nexthop object*
@@ -404,8 +408,8 @@ instead of encoding the next hop inline in the route.  When such a route is
 encountered, ``ovn-controller`` resolves the referenced nexthop object
 against the kernel nexthop table (``RTM_GETNEXTHOP``) to obtain the actual
 next hop address(es) and output interface(s).  Nexthop groups are expanded
-so that a single route backed by a group results in one ``Learned_Route``
-record per usable group member.  With the ``net.ipv4.nexthop_compat_mode``
+so that a single route backed by a group results in one learned route per
+usable group member.  With the ``net.ipv4.nexthop_compat_mode``
 sysctl enabled, which is the default, the kernel reports the resolved next
 hop inline as well, but ``ovn-controller`` resolves through the nexthop id
 whenever the route carries one so that both settings behave the same.
@@ -426,14 +430,43 @@ These flows implement longest-prefix-match forwarding for the learned
 routes.  Learned routes receive a lower priority than static routes,
 ensuring that explicitly configured routes always take precedence.
 
+Learned Routes of Gateway Routers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A distributed router routes traffic on the chassis where it enters the
+router, so the routes it learns must be installed on every chassis.  A
+gateway router routes all of its traffic on its own chassis, so
+``ovn-controller`` installs the routes it learns as OpenFlow on that
+chassis only, in the same ``lr_in_ip_routing`` and
+``lr_in_ip_routing_ecmp`` stages and with the same priorities that
+``ovn-northd`` would use.  This avoids the cost of writing every route to
+the Southbound database and of translating it into logical flows.
+
+If the gateway router is connected to an OVN interconnection transit
+switch, ``ovn-controller`` also records the learned routes in the
+``Learned_Route`` table, so that ``ovn-ic`` can advertise them to other
+availability zones.  These records carry
+``external_ids:chassis-local=true`` and ``ovn-northd`` does not generate
+logical flows for them.
+
+Inspecting Learned Routes
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the controller management interface to list the routes learned on a
+chassis::
+
+    $ ovn-appctl -t ovn-controller route/learned-list
+
+The ``chassis-local`` field shows whether a route is installed by
+``ovn-controller`` on this chassis.
+
 Disabling Route Learning
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 Route learning can be disabled on a per-router or per-port basis by
 setting the ``dynamic-routing-no-learning`` option to ``true``.  When
-this option is enabled, ``ovn-controller`` does not create
-``Learned_Route`` records for the affected router or port and removes any
-previously learned routes.
+this option is enabled, ``ovn-controller`` does not learn routes for the
+affected router or port and removes any previously learned routes.
 
 VRF Management
 --------------

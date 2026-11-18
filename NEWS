@@ -52,6 +52,15 @@ Post v26.09.0
      router to a transit switch.  Accordingly, "ovn-ic-nbctl trp-add" no
      longer requires a trailing network or chassis argument.
    - Dynamic Routing:
+     * ovn-controller now installs the routes that gateway routers learn
+       from the host routing table as OpenFlow on the gateway chassis,
+       instead of writing them to the SB Learned_Route table for ovn-northd
+       to translate.  Use "ovn-appctl -t ovn-controller route/learned-list"
+       to inspect learned routes.  The routes of gateway routers connected
+       to a transit switch are still recorded in Learned_Route for ovn-ic,
+       marked with "external_ids:chassis-local=true" so that ovn-northd
+       does not translate them.  The routes of distributed routers are
+       handled as before.
      * Remove the "other_config:dynamic-routing-arp-prefer-local"
        option from Logical Switches.  EVPN-learned MAC bindings are
        now written to the SB MAC_Binding table and consumed at the

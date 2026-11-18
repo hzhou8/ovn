@@ -79,6 +79,15 @@ struct advertise_datapath_entry {
     char vrf_name[IFNAMSIZ + 1];
     struct in6_addr ipv4_nexthop;
     struct in6_addr ipv6_nexthop;
+    /* The router is a gateway router.  All of its traffic is routed on this
+     * chassis, so the routes it learns are installed here only.  The routes
+     * learned by other routers are written to SB Learned_Route for
+     * ovn-northd to install on every chassis. */
+    bool gateway_router;
+    /* The router is connected to a transit switch.  ovn-ic advertises the
+     * routes it learns to other availability zones, so they are also written
+     * to SB Learned_Route. */
+    bool interconnected;
 
     struct hmap routes;
 

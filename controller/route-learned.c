@@ -26,6 +26,7 @@
 #include "coverage.h"
 #include "id-pool.h"
 #include "lflow.h"
+#include "lport.h"
 #include "openvswitch/match.h"
 #include "openvswitch/vlog.h"
 #include "vec.h"
@@ -64,6 +65,12 @@ struct learned_route_entry {
     char *eth_src;
     char *logical_port;
     bool stale;
+    /* Installed as OpenFlow on this chassis, through 'group'. */
+    bool chassis_local;
+    /* Written to SB Learned_Route, see route_learned_sb_sync(). */
+    bool sb_sync;
+    /* Scratch for route_learned_sb_sync(): the SB row exists. */
+    bool in_sb;
     struct learned_route_group *group;
 };
 
@@ -361,6 +368,23 @@ learned_route_entry_create(const struct sbrec_datapath_binding *datapath,
     uint32_t hash = learned_route_hash(datapath, logical_port, prefix, plen,
                                        nexthop);
     hmap_insert(&learned_routes, &e->node, hash);
+    return e;
+}
+
+/* Adds 'e' to its group, which installs its flows, or removes it. */
+static void
+learned_route_entry_set_chassis_local(struct learned_route_entry *e,
+                                      bool chassis_local)
+{
+    if (e->chassis_local == chassis_local) {
+        return;
+    }
+    e->chassis_local = chassis_local;
+
+    if (!chassis_local) {
+        learned_route_group_remove_entry(e);
+        return;
+    }
 
     struct learned_route_group *g =
         learned_route_group_find(e->dp_key, &e->prefix, e->plen,
@@ -370,14 +394,14 @@ learned_route_entry_create(const struct sbrec_datapath_binding *datapath,
                                        e->route_table_id);
     }
     learned_route_group_add_entry(g, e);
-    return e;
 }
 
 void
 route_learned_sync(const struct vector *kernel_routes,
                    const struct sbrec_datapath_binding *datapath,
                    const struct smap *bound_ports,
-                   struct ovsdb_idl_index *sbrec_port_binding_by_name)
+                   struct ovsdb_idl_index *sbrec_port_binding_by_name,
+                   bool chassis_local, bool sb_sync)
 {
     const struct re_nl_received_route_node *learned_route;
     VECTOR_FOR_EACH_PTR (kernel_routes, learned_route) {
@@ -410,10 +434,14 @@ route_learned_sync(const struct vector *kernel_routes,
                     e->stale = false;
                 }
             } else {
-                learned_route_entry_create(datapath, logical_port,
-                                           &learned_route->prefix,
-                                           learned_route->plen,
-                                           &learned_route->nexthop);
+                e = learned_route_entry_create(datapath, logical_port,
+                                               &learned_route->prefix,
+                                               learned_route->plen,
+                                               &learned_route->nexthop);
+            }
+            if (e) {
+                learned_route_entry_set_chassis_local(e, chassis_local);
+                e->sb_sync = sb_sync;
             }
         }
     }
@@ -450,6 +478,113 @@ route_learned_remove_stale(void)
             learned_route_entry_destroy(e);
         }
     }
+}
+
+/* Returns true if 'pb', directly or through its chassis-redirect port, is
+ * bound to 'chassis'. */
+static bool
+learned_route_port_is_local(const struct sbrec_port_binding *pb,
+                            const struct sbrec_chassis *chassis,
+                            struct ovsdb_idl_index *sbrec_port_binding_by_name)
+{
+    if (!pb) {
+        return false;
+    }
+    if (pb->chassis == chassis) {
+        return true;
+    }
+
+    const struct sbrec_port_binding *cr_pb =
+        lport_get_cr_port(sbrec_port_binding_by_name, pb, NULL);
+    return cr_pb && cr_pb->chassis == chassis;
+}
+
+static struct learned_route_entry *
+learned_route_find_sb(const struct sbrec_learned_route *sb_route)
+{
+    struct in6_addr prefix, nexthop;
+    unsigned int plen;
+
+    if (!sb_route->datapath
+        || !ip46_parse_cidr(sb_route->ip_prefix, &prefix, &plen)
+        || !ip46_parse(sb_route->nexthop, &nexthop)) {
+        return NULL;
+    }
+    return learned_route_find(sb_route->datapath, sb_route->logical_port,
+                              &prefix, plen, &nexthop);
+}
+
+bool
+route_learned_sb_sync(struct ovsdb_idl_txn *ovnsb_idl_txn,
+                      const struct sbrec_learned_route_table *table,
+                      const struct sbrec_chassis *chassis,
+                      struct ovsdb_idl_index *sbrec_port_binding_by_name)
+{
+    bool done = true;
+
+    struct learned_route_entry *e;
+    HMAP_FOR_EACH (e, node, &learned_routes) {
+        e->in_sb = false;
+    }
+
+    /* Keep the rows of the routes we still sync, if they are marked as
+     * chassis-local exactly when the routes are installed here, and delete
+     * every other row of a port bound here, including the ones that older
+     * ovn-controller versions wrote, since nothing else would withdraw
+     * them. */
+    const struct sbrec_learned_route *sb_route;
+    SBREC_LEARNED_ROUTE_TABLE_FOR_EACH_SAFE (sb_route, table) {
+        if (!learned_route_port_is_local(sb_route->logical_port, chassis,
+                                         sbrec_port_binding_by_name)) {
+            continue;
+        }
+        bool marked = smap_get_bool(&sb_route->external_ids,
+                                    OVN_LR_CHASSIS_LOCAL_KEY, false);
+        e = learned_route_find_sb(sb_route);
+        if (e && e->sb_sync && !e->in_sb && e->chassis_local == marked) {
+            e->in_sb = true;
+            continue;
+        }
+        if (!ovnsb_idl_txn) {
+            done = false;
+            continue;
+        }
+        sbrec_learned_route_delete(sb_route);
+    }
+
+    HMAP_FOR_EACH (e, node, &learned_routes) {
+        if (!e->sb_sync || e->in_sb) {
+            continue;
+        }
+        if (!ovnsb_idl_txn) {
+            done = false;
+            break;
+        }
+        const struct sbrec_port_binding *pb =
+            lport_lookup_by_name(sbrec_port_binding_by_name, e->logical_port);
+        if (!pb || !pb->datapath) {
+            continue;
+        }
+
+        char *prefix_s = normalize_v46_prefix(&e->prefix, e->plen);
+        char *nexthop_s = normalize_v46(&e->nexthop);
+        sb_route = sbrec_learned_route_insert(ovnsb_idl_txn);
+        sbrec_learned_route_set_datapath(sb_route, pb->datapath);
+        sbrec_learned_route_set_logical_port(sb_route, pb);
+        sbrec_learned_route_set_ip_prefix(sb_route, prefix_s);
+        sbrec_learned_route_set_nexthop(sb_route, nexthop_s);
+        if (e->chassis_local) {
+            const struct smap external_ids =
+                SMAP_CONST1(&external_ids, OVN_LR_CHASSIS_LOCAL_KEY, "true");
+            sbrec_learned_route_set_external_ids(sb_route, &external_ids);
+        }
+        e->in_sb = true;
+
+        free(prefix_s);
+        free(nexthop_s);
+    }
+
+    return done;
 }
 
 static int
@@ -808,9 +943,9 @@ route_learned_list(struct unixctl_conn *conn, int argc OVS_UNUSED,
             e->plen, OVN_ROUTE_SOURCE_LEARNED, false, false, false);
         ds_put_format(&ds,
                       "datapath=%"PRIu64" logical_port=%s ip_prefix=%s "
-                      "nexthop=%s priority=%"PRIu16"\n",
+                      "nexthop=%s priority=%"PRIu16" chassis-local=%s\n",
                       e->dp_key, e->logical_port, prefix_s, nexthop_s,
-                      priority);
+                      priority, e->chassis_local ? "true" : "false");
         free(prefix_s);
         free(nexthop_s);
     }

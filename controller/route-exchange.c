@@ -35,6 +35,7 @@
 #include "route.h"
 #include "route-exchange.h"
 #include "route-exchange-netlink.h"
+#include "route-learned.h"
 
 VLOG_DEFINE_THIS_MODULE(route_exchange);
 static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 20);
@@ -64,13 +65,6 @@ struct route_exchange_state {
 static struct hmap _maintained_route_tables =
     HMAP_INITIALIZER(&_maintained_route_tables);
 static struct sset _maintained_vrfs = SSET_INITIALIZER(&_maintained_vrfs);
-
-struct route_entry {
-    struct hmap_node hmap_node;
-
-    const struct sbrec_learned_route *sb_route;
-    bool stale;
-};
 
 static uint32_t
 maintained_route_table_hash(uint32_t table_id)
@@ -168,201 +162,6 @@ route_exchange_state_destroy(struct route_exchange_state *state)
 
     hmap_destroy(&state->tables);
     free(state);
-}
-
-static struct route_entry *
-route_add_entry(struct hmap *routes,
-                const struct sbrec_learned_route *sb_route,
-                bool stale)
-{
-    struct route_entry *route_e = xmalloc(sizeof *route_e);
-    *route_e = (struct route_entry) {
-        .sb_route = sb_route,
-        .stale = stale,
-    };
-
-    uint32_t hash = uuid_hash(&sb_route->datapath->header_.uuid);
-    hash = hash_string(sb_route->logical_port->logical_port, hash);
-    hash = hash_string(sb_route->ip_prefix, hash);
-
-    hmap_insert(routes, &route_e->hmap_node, hash);
-    return route_e;
-}
-
-static struct route_entry *
-route_lookup(struct hmap *route_map,
-             const struct sbrec_datapath_binding *sb_db,
-             const struct sbrec_port_binding *logical_port,
-             const char *ip_prefix, const char *nexthop)
-{
-    struct route_entry *route_e;
-    uint32_t hash;
-
-    hash = uuid_hash(&sb_db->header_.uuid);
-    hash = hash_string(logical_port->logical_port, hash);
-    hash = hash_string(ip_prefix, hash);
-
-    HMAP_FOR_EACH_WITH_HASH (route_e, hmap_node, hash, route_map) {
-        if (route_e->sb_route->datapath != sb_db) {
-            continue;
-        }
-        if (route_e->sb_route->logical_port != logical_port) {
-            continue;
-        }
-        if (strcmp(route_e->sb_route->ip_prefix, ip_prefix)) {
-            continue;
-        }
-        if (strcmp(route_e->sb_route->nexthop, nexthop)) {
-            continue;
-        }
-
-        return route_e;
-    }
-
-    return NULL;
-}
-
-static void
-sb_sync_learned_routes(const struct vector *learned_routes,
-                       const struct sbrec_datapath_binding *datapath,
-                       const struct smap *bound_ports,
-                       struct ovsdb_idl_txn *ovnsb_idl_txn,
-                       struct ovsdb_idl_index *sbrec_port_binding_by_name,
-                       struct ovsdb_idl_index *sbrec_learned_route_by_datapath,
-                       bool *sb_changes_pending,
-                       const struct sbrec_chassis *chassis)
-{
-    struct hmap sync_routes = HMAP_INITIALIZER(&sync_routes);
-    const struct sbrec_learned_route *sb_route;
-    struct hmapx lrp_with_dr_port_name =
-        HMAPX_INITIALIZER(&lrp_with_dr_port_name);
-
-    struct sbrec_learned_route *filter =
-        sbrec_learned_route_index_init_row(sbrec_learned_route_by_datapath);
-    sbrec_learned_route_index_set_datapath(filter, datapath);
-    SBREC_LEARNED_ROUTE_FOR_EACH_EQUAL (sb_route, filter,
-                                        sbrec_learned_route_by_datapath) {
-        const struct sbrec_port_binding *cr_pb =
-            lport_get_cr_port(sbrec_port_binding_by_name,
-                              sb_route->logical_port, NULL);
-        struct route_entry *route_e = NULL;
-
-        /* Collect the set of unique logical ports we learned routes on. The
-         * (potentially expensive) dynamic-routing-port-name lookups are
-         * postponed until after the loop so that they are performed once per
-         * logical port instead of once per learned route. */
-        hmapx_add(&lrp_with_dr_port_name,
-                  CONST_CAST(void *, sb_route->logical_port));
-
-        if (sb_route->logical_port->chassis == chassis ||
-            (cr_pb && cr_pb->chassis == chassis)) {
-            route_e = route_add_entry(&sync_routes, sb_route, false);
-        }
-
-        /* If the port is not local we don't care about it.
-         * Some other ovn-controller will handle it.
-         * We may not use smap_get since the value might be validly NULL. */
-        if (!smap_get_node(bound_ports,
-                           sb_route->logical_port->logical_port)) {
-            continue;
-        }
-        if (route_e) {
-            route_e->stale = true;
-            continue;
-        }
-        route_add_entry(&sync_routes, sb_route, true);
-    }
-    sbrec_learned_route_index_destroy_row(filter);
-
-    /* Drop the logical ports that don't have a dynamic-routing-port-name set,
-     * either directly or via their distributed gateway port. */
-    struct hmapx_node *lrp_node;
-    HMAPX_FOR_EACH_SAFE (lrp_node, &lrp_with_dr_port_name) {
-        const struct sbrec_port_binding *lrp = lrp_node->data;
-        const struct sbrec_port_binding *cr_pb =
-            lport_get_cr_port(sbrec_port_binding_by_name, lrp, NULL);
-        const char *dynamic_routing_port_name =
-            smap_get(&lrp->options, "dynamic-routing-port-name");
-        if (!dynamic_routing_port_name && cr_pb) {
-            dynamic_routing_port_name =
-                smap_get(&cr_pb->options, "dynamic-routing-port-name");
-        }
-        if (!dynamic_routing_port_name) {
-            hmapx_delete(&lrp_with_dr_port_name, lrp_node);
-        }
-    }
-
-    if (!hmapx_is_empty(&lrp_with_dr_port_name)) {
-        struct route_entry *route_e;
-        HMAP_FOR_EACH (route_e, hmap_node, &sync_routes) {
-            if (!hmapx_contains(&lrp_with_dr_port_name,
-                                route_e->sb_route->logical_port)) {
-                route_e->stale = true;
-            }
-        }
-    }
-    hmapx_destroy(&lrp_with_dr_port_name);
-
-    struct re_nl_received_route_node *learned_route;
-    VECTOR_FOR_EACH_PTR (learned_routes, learned_route) {
-        char *ip_prefix = normalize_v46_prefix(&learned_route->prefix,
-                                               learned_route->plen);
-        char *nexthop = normalize_v46(&learned_route->nexthop);
-
-        struct smap_node *port_node;
-        SMAP_FOR_EACH (port_node, bound_ports) {
-            /* The user specified an ifname, but we learned it on a different
-             * port. */
-            if (port_node->value && strcmp(port_node->value,
-                                           learned_route->ifname)) {
-                continue;
-            }
-
-            const struct sbrec_port_binding *logical_port =
-                lport_lookup_by_name(sbrec_port_binding_by_name,
-                                     port_node->key);
-            if (!logical_port) {
-                continue;
-            }
-
-            bool no_learning = smap_get_bool(&logical_port->options,
-                                             "dynamic-routing-no-learning",
-                                             false);
-            if (no_learning) {
-                continue;
-            }
-
-            struct route_entry *route_e =
-                route_lookup(&sync_routes, datapath,
-                             logical_port, ip_prefix, nexthop);
-            if (route_e) {
-                route_e->stale = false;
-            } else {
-                if (!ovnsb_idl_txn) {
-                    *sb_changes_pending = true;
-                    continue;
-                }
-                sb_route = sbrec_learned_route_insert(ovnsb_idl_txn);
-                sbrec_learned_route_set_datapath(sb_route, datapath);
-                sbrec_learned_route_set_logical_port(sb_route, logical_port);
-                sbrec_learned_route_set_ip_prefix(sb_route, ip_prefix);
-                sbrec_learned_route_set_nexthop(sb_route, nexthop);
-
-                route_add_entry(&sync_routes, sb_route, false);
-            }
-        }
-        free(ip_prefix);
-        free(nexthop);
-    }
-
-    struct route_entry *route_e;
-    HMAP_FOR_EACH_POP (route_e, hmap_node, &sync_routes) {
-        if (route_e->stale) {
-            sbrec_learned_route_delete(route_e->sb_route);
-        }
-        free(route_e);
-    }
-    hmap_destroy(&sync_routes);
 }
 
 /* Last route_exchange netlink operation. */
@@ -479,13 +278,15 @@ advertised_routes_destroy(struct hmap *advertised_routes)
     hmap_destroy(advertised_routes);
 }
 
-/* Turns the routes OVN learns from the table 'rt' into Learned_Route rows of
- * every datapath in 'datapaths' ('struct advertise_datapath_entry *'). */
+/* Installs the routes OVN learns from the table 'rt' into the in-memory
+ * learned-route table of every datapath in 'datapaths'
+ * ('struct advertise_datapath_entry *').  Routes of those datapaths that are
+ * no longer present are left stale for route_learned_remove_stale(). */
 static void
 route_table_resolve_and_sync(
     struct route_table_state *rt, const struct hmapx *datapaths,
     const struct route_exchange_ctx_in *r_ctx_in,
-    struct route_exchange_ctx_out *r_ctx_out)
+    struct route_exchange_ctx_out *r_ctx_out OVS_UNUSED)
 {
     struct vector received_routes =
         VECTOR_EMPTY_INITIALIZER(struct re_nl_received_route_node);
@@ -503,19 +304,17 @@ route_table_resolve_and_sync(
     HMAPX_FOR_EACH (dp_node, datapaths) {
         const struct advertise_datapath_entry *adpe = dp_node->data;
 
-        sb_sync_learned_routes(&received_routes, adpe->db,
-                               &adpe->bound_ports,
-                               r_ctx_in->ovnsb_idl_txn,
-                               r_ctx_in->sbrec_port_binding_by_name,
-                               r_ctx_in->sbrec_learned_route_by_datapath,
-                               &r_ctx_out->sb_changes_pending,
-                               r_ctx_in->chassis);
+        route_learned_mark_datapath_stale(adpe->db->tunnel_key);
+        route_learned_sync(&received_routes, adpe->db, &adpe->bound_ports,
+                           r_ctx_in->sbrec_port_binding_by_name,
+                           adpe->gateway_router,
+                           !adpe->gateway_router || adpe->interconnected);
     }
 
     vector_destroy(&received_routes);
 }
 
-/* Redoes the Learned_Route rows of every table in 'changed_tables' ('struct
+/* Reinstalls learned routes of every table in 'changed_tables' ('struct
  * route_table_state'). */
 static enum route_exchange_handled
 resync_changed_tables(const struct hmapx *changed_tables,
@@ -524,12 +323,6 @@ resync_changed_tables(const struct hmapx *changed_tables,
 {
     if (hmapx_is_empty(changed_tables)) {
         return ROUTE_EXCHANGE_UNCHANGED;
-    }
-
-    if (!r_ctx_in->ovnsb_idl_txn) {
-        /* Without a transaction we could only record that there are changes
-         * left to write, which a full run does better. */
-        return ROUTE_EXCHANGE_UNHANDLED;
     }
 
     struct hmap advertised_routes = HMAP_INITIALIZER(&advertised_routes);
@@ -555,6 +348,7 @@ resync_changed_tables(const struct hmapx *changed_tables,
     }
 
     advertised_routes_destroy(&advertised_routes);
+    route_learned_remove_stale();
 
     return handled;
 }
@@ -605,7 +399,7 @@ route_exchange_handle_nexthop_changes(
     /* Only a nexthop object one of the routes we learned resolves through can
      * change what we learned.  Anything else, e.g. the FDB nexthops used by
      * EVPN or the ones used by routes in tables we do not sync, leaves the
-     * Learned_Route rows as they are. */
+     * learned routes as they are. */
     struct route_table_state *rt;
     HMAP_FOR_EACH (rt, node, &state->tables) {
         uint32_t id;
@@ -638,6 +432,10 @@ route_exchange_run(struct route_exchange_state *state,
     int error;
 
     CLEAR_ROUTE_EXCHANGE_NL_STATUS();
+    /* Datapaths that leave dynamic-routing are not visited below.  Marking
+     * every learned route stale first withdraws those, while sync clears the
+     * flag on routes that are still present. */
+    route_learned_mark_all_stale();
     const struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH (ad, node, r_ctx_in->announce_routes) {
         uint32_t table_id = route_get_table_id(ad->db);
@@ -730,6 +528,7 @@ route_exchange_run(struct route_exchange_state *state,
     }
     sset_destroy(&old_maintained_vrfs);
     advertised_routes_destroy(&advertised_routes);
+    route_learned_remove_stale();
 }
 
 void

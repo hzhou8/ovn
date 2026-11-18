@@ -4208,9 +4208,8 @@ tcp.flags = RST;
         </p>
 
         <p>
-          This option disables adding routes to
-          <ref table="Learned_Route" db="OVN_Southbound"/> and will also
-          remove learned routes.
+          This option disables learning routes on this port and will also
+          remove routes already learned on it.
         </p>
       </column>
 
@@ -5765,8 +5764,24 @@ tcp.flags = RST;
     <p>
       Each record represents a route that was learned by ovn using some
       dynamic routing logic outside of ovn.
+    </p>
+
+    <p>
       It is populated by <code>ovn-controller</code> with routes it learns
-      locally.
+      locally.  <code>ovn-northd</code> translates the routes of distributed
+      routers into logical flows, since their traffic can be routed on any
+      chassis.
+    </p>
+
+    <p>
+      A gateway router routes all of its traffic on its own chassis, so
+      <code>ovn-controller</code> installs the routes it learns there as
+      OpenFlow itself; use <code>ovn-appctl -t ovn-controller
+      route/learned-list</code> to inspect them.  It records them in this
+      table only if the router is connected to a transit switch, so that
+      <code>ovn-ic</code> can advertise them to other availability zones,
+      and marks those records with <ref column="external_ids"
+      key="chassis-local"/>.
     </p>
 
     <column name="datapath">
