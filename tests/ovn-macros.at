@@ -1052,6 +1052,22 @@ wait_row_count() {
       ovn-${db}ctl list $table])
 }
 
+# now_ms
+#
+# Prints the current time in milliseconds.
+now_ms() {
+    date +%s%3N
+}
+
+# daemon_cpu_ms PIDFILE
+#
+# Prints the CPU time, user plus system and summed over all threads, in
+# milliseconds that the daemon with pidfile PIDFILE has used so far.
+daemon_cpu_ms() {
+    awk -v hz=$(getconf CLK_TCK) '{print int(($14 + $15) * 1000 / hz)}' \
+        /proc/$(cat $1)/stat
+}
+
 # fetch_column [DATABASE:]TABLE COLUMN [CONDITION...]
 #
 # Fetches and prints all the values of COLUMN in the rows of TABLE

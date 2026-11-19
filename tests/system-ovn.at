@@ -17632,6 +17632,143 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([dynamic-routing - learned route scale])
+AT_KEYWORDS([dynamic-routing perf])
+
+# Measures how long it takes until the flows of many routes learned at once,
+# or withdrawn at once, are in place, and the CPU time ovn-controller,
+# ovn-northd and the SB ovsdb-server spend on it.  It looks at nothing but
+# OpenFlow and SB, so that the numbers stay comparable however the learned
+# routes get installed.  Results are appended to
+# dynamic-routing-perf.results in the testsuite directory.
+# OVN_LEARNED_ROUTE_SCALE sets the number of routes.
+n_routes=${OVN_LEARNED_ROUTE_SCALE:-10000}
+results=$at_suite_dir/dynamic-routing-perf.results
+
+VRF_RESERVE([1337])
+
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+
+ADD_BR([br-int])
+check ovs-vsctl                                                                     \
+    -- set Open_vSwitch . external-ids:system-id=hv1                                \
+    -- set Open_vSwitch . external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+    -- set Open_vSwitch . external-ids:ovn-encap-type=geneve                        \
+    -- set Open_vSwitch . external-ids:ovn-encap-ip=169.0.0.1                       \
+    -- set bridge br-int fail-mode=secure other-config:disable-in-band=true
+
+start_daemon ovn-controller
+check ovn-nbctl                                                 \
+    -- lr-add lr                                                \
+      -- set logical_router lr options:chassis=hv1              \
+                               options:dynamic-routing=true     \
+                               options:requested-tnl-key=1337   \
+    -- lrp-add lr lrp1 00:00:00:00:00:01 1.1.1.1/24             \
+    -- lrp-add lr lrp2 00:00:00:00:00:02 2.2.2.1/24             \
+      -- lrp-set-options lrp2 dynamic-routing-port-name=vif2    \
+                              dynamic-routing-maintain-vrf=true \
+    -- ls-add ls1                                               \
+      -- lsp-add-router-port ls1 ls1-lr lrp1                    \
+      -- lsp-add ls1 vif1                                       \
+    -- ls-add ls2                                               \
+      -- lsp-add-router-port ls2 ls2-lr lrp2                    \
+      -- lsp-add ls2 vif2
+
+check ovs-vsctl add-port br-int vif1 \
+    -- set interface vif1 type=internal external_ids:iface-id=vif1
+check ovs-vsctl add-port br-int vif2 \
+    -- set interface vif2 type=internal external_ids:iface-id=vif2
+check ip link set vif2 up
+check ovn-nbctl --wait=hv sync
+wait_for_ports_up vif1
+wait_for_ports_up vif2
+
+# The testsuite's seq forks once per number, awk does not.
+awk -v n=$n_routes 'BEGIN {
+    for (i = 0; i < n; i++) {
+        printf "route add 100.%d.%d.0/24 via 2.2.2.2 dev vif2 onlink", \
+               int(i / 256) % 256, i % 256
+        print " vrf ovnvrf1337 proto zebra"
+    }
+}' > routes-add
+sed 's/^route add/route del/' routes-add > routes-del
+
+ip_routing=$(ovn-debug lflow-stage-to-oftable lr_in_ip_routing)
+
+learned_flow_count() {
+    ovs-ofctl dump-flows br-int table=$ip_routing | grep -c 'nw_dst=100\.' \
+        || true
+}
+
+# Waits until there are $1 flows for learned routes.  Polls more often than
+# OVS_WAIT_UNTIL and avoids seq, so that the time it took is accurate.
+wait_learned_flow_count() {
+    local i=0
+    while test $i -lt 6000; do
+        test "$(learned_flow_count)" = "$1" && return 0
+        sleep 0.05
+        i=$((i + 1))
+    done
+    AT_FAIL_IF([:])
+}
+
+# Records the CPU time used so far by ovn-controller, ovn-northd and the SB
+# ovsdb-server, the number of SB logical flows and, last, the current time.
+perf_sample() {
+    sample_ctrl=$(daemon_cpu_ms $ovs_base/ovn-controller.pid)
+    sample_northd=$(daemon_cpu_ms $ovs_base/northd/ovn-northd.pid)
+    sample_sb=$(daemon_cpu_ms $ovs_base/ovn-sb/ovsdb-server.pid)
+    sample_lflows=$(count_rows Logical_Flow)
+    sample_ms=$(now_ms)
+}
+
+# Appends what changed since the last perf_sample to the results.
+perf_record() {
+    local end_ms=$(now_ms)
+    local ms=$sample_ms ctrl=$sample_ctrl northd=$sample_northd
+    local sb=$sample_sb lflows=$sample_lflows
+
+    perf_sample
+    {
+        echo
+        echo "$at_desc_line"
+        echo "  Results for '$1'"
+        echo "  ---"
+        echo "  Wall time (msec): $((end_ms - ms))"
+        echo "  ovn-controller CPU (msec): $((sample_ctrl - ctrl))"
+        echo "  ovn-northd CPU (msec): $((sample_northd - northd))"
+        echo "  SB ovsdb-server CPU (msec): $((sample_sb - sb))"
+        echo "  SB Learned_Route rows: $(count_rows Learned_Route)"
+        echo "  SB Logical_Flow rows added: $((sample_lflows - lflows))"
+    } | tee -a "$results"
+}
+
+perf_sample
+check ip -batch routes-add
+wait_learned_flow_count $n_routes
+perf_record "Learn $n_routes routes"
+
+check ovn-nbctl --wait=hv sync
+perf_sample
+check ip -batch routes-del
+wait_learned_flow_count 0
+perf_record "Withdraw $n_routes routes"
+
+OVN_CLEANUP_CONTROLLER([hv1])
+
+OVN_CLEANUP_NORTHD
+
+# Changing that many routes at once overflows the netlink receive buffer.
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/connection dropped.*/d
+/netlink receive buffer overflowed/d"])
+
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([dynamic-routing - multiple DGP])
 
 VRF_RESERVE([1337])

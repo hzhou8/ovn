@@ -1,0 +1,184 @@
+AT_BANNER([dynamic routing performance tests])
+
+# ===========================================================================
+# Cost of distributing dynamically learned routes through the Southbound DB.
+#
+# ovn-controller writes every route it learns from a VRF to SB Learned_Route.
+# ovn-northd translates each row into logical flows and every chassis on which
+# the router is local installs them.
+#
+# The rows are created the way ovn-controller on chassis "gw" would create
+# them.  "gw" is not running, so the ovn-controllers of the test leave the
+# rows alone.
+#
+# Learning routes from a VRF needs a kernel, "dynamic-routing - learned route
+# scale" in system-ovn.at measures the learning chassis itself.
+#
+# Results land in ${at_suite_dir}/results (see `make check-perf`).
+# ===========================================================================
+
+OVS_START_SHELL_HELPERS
+# dr_perf_sample
+#
+# Records the CPU time used so far by ovn-northd, the SB ovsdb-server and the
+# ovn-controllers of all $n_hv chassis, the number of SB logical flows, the
+# number of OpenFlow flows on hv1, the size of the SB database file and, last,
+# the current time.
+dr_perf_sample() {
+    local hv
+    sample_northd=$(daemon_cpu_ms $ovs_base/northd/ovn-northd.pid)
+    sample_sb=$(daemon_cpu_ms $ovs_base/ovn-sb/ovsdb-server.pid)
+    sample_ctrl=0
+    for hv in $(seq 1 $n_hv); do
+        sample_ctrl=$((sample_ctrl +
+                       $(daemon_cpu_ms $ovs_base/hv$hv/ovn-controller.pid)))
+    done
+    sample_lflows=$(count_rows Logical_Flow)
+    sample_flows=$(as hv1 ovs-ofctl dump-aggregate br-int |
+                   sed 's/.*flow_count=\([[0-9]]*\).*/\1/')
+    sample_sb_size=$(stat -c %s $ovs_base/ovn-sb/ovn-sb.db)
+    sample_ms=$(now_ms)
+}
+
+# dr_perf_record DESCRIPTION
+#
+# Appends what changed since the last dr_perf_sample to the results.
+dr_perf_record() {
+    local end_ms=$(now_ms)
+    local ms=$sample_ms northd=$sample_northd sb=$sample_sb
+    local ctrl=$sample_ctrl lflows=$sample_lflows flows=$sample_flows
+    local sb_size=$sample_sb_size
+
+    dr_perf_sample
+    {
+        echo
+        echo "$at_desc_line"
+        echo "  Results for '$1'"
+        echo "  ---"
+        echo "  Wall time (msec): $((end_ms - ms))"
+        echo "  ovn-northd CPU (msec): $((sample_northd - northd))"
+        echo "  SB ovsdb-server CPU (msec): $((sample_sb - sb))"
+        echo "  ovn-controller CPU, $n_hv chassis (msec): $((sample_ctrl - ctrl))"
+        echo "  SB Learned_Route rows: $(count_rows Learned_Route)"
+        echo "  SB Logical_Flow rows added: $((sample_lflows - lflows))"
+        echo "  OpenFlow flows added per chassis: $((sample_flows - flows))"
+        echo "  SB database file growth (bytes): $((sample_sb_size - sb_size))"
+    } >> "$at_suite_dir/results"
+}
+
+# dr_perf_learned_flow_count
+#
+# Prints the number of flows hv1 has for the learned routes.
+dr_perf_learned_flow_count() {
+    as hv1 ovs-ofctl dump-flows br-int \
+        table=$(ovn-debug lflow-stage-to-oftable lr_in_ip_routing) |
+        grep -c 'nw_dst=100\.' || true
+}
+OVS_END_SHELL_HELPERS
+
+# DR_PERF_LEARNED_ROUTES_VIA_SB(HYPERVISORS, ROUTES)
+#
+# Configures a distributed router with dynamic routing that is local to
+# HYPERVISORS chassis.  Then lets the ovn-controller on the gateway
+# chassis learn ROUTES routes through SB, and withdraw them again.
+#
+#    hv1 ... hvN        ls0         lr0             "gw"
+#   vif1 ... vifN ----- ls0 ----- lr0 ---- lr0-ext --- ROUTES learned routes
+#                                          (DGP)        via 172.16.0.2
+#
+m4_define([DR_PERF_LEARNED_ROUTES_VIA_SB], [
+    n_hv=$1
+    n_routes=$2
+    ovn_start
+
+    check ovn-nbctl                                                  \
+        -- lr-add lr0                                                \
+        -- set Logical_Router lr0 options:dynamic-routing=true       \
+        -- lrp-add lr0 lr0-ext 00:00:00:00:01:01 172.16.0.1/16       \
+        -- lrp-set-gateway-chassis lr0-ext gw                        \
+        -- lrp-add lr0 lr0-ls0 00:00:00:00:00:01 10.0.0.1/16         \
+        -- ls-add ls0                                                \
+        -- lsp-add-router-port ls0 ls0-lr0 lr0-ls0
+
+    # There are SSL certificates for hv1 to hv10 only, connect through the
+    # unix socket instead.
+    HAVE_OPENSSL=no
+    net_add n1
+    for hv in $(seq 1 $n_hv); do
+        sim_add hv$hv
+        as hv$hv
+        check ovs-vsctl add-br br-phys
+        ovn_attach n1 br-phys 192.168.0.$hv
+        check ovn-nbctl lsp-add ls0 vif$hv
+        check ovs-vsctl add-port br-int vif$hv \
+            -- set Interface vif$hv external_ids:iface-id=vif$hv
+    done
+    as
+
+    # Bind the gateway port to "gw" the way its ovn-controller would.
+    check ovn-sbctl chassis-add gw geneve 192.168.1.1
+    wait_row_count Port_Binding 1 logical_port=cr-lr0-ext
+    check ovn-sbctl set Port_Binding \
+        $(fetch_column Port_Binding _uuid logical_port=cr-lr0-ext) \
+        chassis=$(fetch_column Chassis _uuid name=gw)
+    for hv in $(seq 1 $n_hv); do
+        wait_for_ports_up vif$hv
+    done
+    check ovn-nbctl --wait=hv sync
+
+    dp=$(fetch_column Datapath_Binding _uuid external_ids:name=lr0)
+    pb=$(fetch_column Port_Binding _uuid logical_port=lr0-ext)
+    # The testsuite's seq forks once per number, awk does not.
+    awk -v n=$n_routes -v dp=$dp -v pb=$pb 'BEGIN {
+        for (i = 0; i < n; i++) {
+            printf "-- create Learned_Route datapath=%s logical_port=%s", \
+                   dp, pb
+            printf " ip_prefix=100.%d.%d.0/24 nexthop=172.16.0.2\n", \
+                   int(i / 256) % 256, i % 256
+        }
+    }' | split -l 1000 - learned-routes.
+
+    # Pausing ovn-northd while the rows are written separates the cost of
+    # writing them from the cost of distributing them.
+    dr_perf_sample
+    check as northd ovn-appctl -t ovn-northd pause
+    for batch in learned-routes.*; do
+        AT_CHECK([ovn-sbctl $(cat $batch)], [0], [ignore])
+    done
+    dr_perf_record "Gateway chassis writes $n_routes learned routes"
+
+    check as northd ovn-appctl -t ovn-northd resume
+    check ovn-nbctl --wait=hv sync
+    dr_perf_record "ovn-northd and $n_hv chassis install $n_routes learned routes"
+    AT_CHECK_UNQUOTED([dr_perf_learned_flow_count], [0], [$n_routes
+])
+
+    check as northd ovn-appctl -t ovn-northd pause
+    check ovn-sbctl --all destroy Learned_Route
+    dr_perf_record "Gateway chassis withdraws $n_routes learned routes"
+
+    check as northd ovn-appctl -t ovn-northd resume
+    check ovn-nbctl --wait=hv sync
+    dr_perf_record "ovn-northd and $n_hv chassis remove $n_routes learned routes"
+    AT_CHECK([dr_perf_learned_flow_count], [0], [0
+])
+
+    for hv in $(seq 1 $n_hv); do
+        OVN_CLEANUP_SBOX([hv$hv], [], [], [], [], [True])
+    done
+    OVN_CLEANUP_NORTHD
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic routing learned routes via SB -- 10 Hypervisors, 10000 Routes])
+AT_KEYWORDS([dynamic-routing learned-route])
+DR_PERF_LEARNED_ROUTES_VIA_SB(10, 10000)
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic routing learned routes via SB -- 50 Hypervisors, 10000 Routes])
+AT_KEYWORDS([dynamic-routing learned-route])
+DR_PERF_LEARNED_ROUTES_VIA_SB(50, 10000)
+AT_CLEANUP
+])
