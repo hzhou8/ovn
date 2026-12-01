@@ -5787,6 +5787,13 @@ tcp.flags = RST;
       This is the nexthop ip we learned from outside of OVN.
     </column>
 
+    <column name="external_ids" key="chassis-local">
+      Set to <code>true</code> by <code>ovn-controller</code> when it
+      installs the route on the learning chassis itself.
+      <code>ovn-northd</code> does not generate logical flows for such
+      records.
+    </column>
+
     <column name="external_ids">
       See <em>External IDs</em> at the beginning of this document.
     </column>

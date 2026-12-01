@@ -138,6 +138,13 @@ en_learned_route_sync_run(struct engine_node *node, void *data)
 }
 
 
+static bool
+learned_route_is_chassis_local(const struct sbrec_learned_route *route)
+{
+    return smap_get_bool(&route->external_ids, OVN_LR_CHASSIS_LOCAL_KEY,
+                         false);
+}
+
 static struct parsed_route *
 parse_route_from_sbrec_route(struct hmap *parsed_routes_out,
                              const struct hmap *lr_datapaths,
@@ -235,6 +242,9 @@ routes_table_sync(
             sbrec_learned_route_delete(sb_route);
             continue;
         }
+        if (learned_route_is_chassis_local(sb_route)) {
+            continue;
+        }
         parse_route_from_sbrec_route(parsed_routes_out,
                                      &lr_datapaths->datapaths,
                                      sb_route);
@@ -266,6 +276,12 @@ learned_route_sync_sb_learned_route_change_handler(struct engine_node *node,
                                                 sbrec_learned_route_table) {
         if (sbrec_learned_route_is_new(changed_route) &&
             sbrec_learned_route_is_deleted(changed_route)) {
+            continue;
+        }
+
+        if ((sbrec_learned_route_is_new(changed_route) ||
+             sbrec_learned_route_is_deleted(changed_route)) &&
+            learned_route_is_chassis_local(changed_route)) {
             continue;
         }
 
