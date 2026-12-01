@@ -5543,11 +5543,14 @@ check ovn_as az2 ovn-nbctl --wait=sb lrp-add lr12 lr12-dr1 00:00:00:00:ff:01 10.
 dr1=$(fetch_column port_binding _uuid logical_port=lr12-dr1)
 datapath=$(fetch_column datapath_binding _uuid external_ids:name=lr12)
 
+# ovn-controller installs chassis-local learned routes itself, but ovn-ic
+# still advertises them.
 check_uuid ovn-sbctl create Learned_Route \
     datapath=$datapath                    \
     logical_port=$dr1                     \
     ip_prefix=192.168.1.0/24              \
-    nexthop=10.0.0.20
+    nexthop=10.0.0.20                     \
+    external_ids:chassis-local=true
 
 # Check Learned_Route adv in ovn-ic
 OVS_WAIT_FOR_OUTPUT([ovn_as az1 ovn-nbctl lr-route-list lr11 | grep 192.168 |
@@ -5557,6 +5560,8 @@ OVS_WAIT_FOR_OUTPUT([ovn_as az1 ovn-nbctl lr-route-list lr11 | grep 192.168 |
 ])
 
 ovn_as az2
+AT_CHECK([ovn-sbctl lflow-list lr12 | grep -c 192.168.1.0], [1], [0
+])
 learned=$(fetch_column Learned_Route _uuid ip_prefix=192.168.1.0/24)
 check ovn-sbctl destroy Learned_Route $learned
 

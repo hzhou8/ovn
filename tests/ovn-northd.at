@@ -18006,6 +18006,59 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - chassis-local learned routes])
+AT_KEYWORDS([dynamic-routing])
+ovn_start
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 option:dynamic-routing=true
+check ovn-nbctl --wait=sb lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+sw0=$(fetch_column port_binding _uuid logical_port=lr0-sw0)
+datapath=$(fetch_column datapath_binding _uuid external_ids:name=lr0)
+
+# ovn-controller installs chassis-local learned routes itself, so they get
+# no logical flows.
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check_uuid ovn-sbctl create Learned_Route datapath=$datapath \
+    logical_port=$sw0 ip_prefix=172.16.0.0/24 nexthop=10.0.0.11 \
+    external_ids:chassis-local=true
+check ovn-nbctl --wait=sb sync
+check_engine_compute learned_route_sync incremental
+check_engine_compute lflow norecompute
+check_row_count Learned_Route 1
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep -c 172.16.0.0], [1], [0
+])
+
+# Rows without the marker are still translated.
+check_uuid ovn-sbctl create Learned_Route datapath=$datapath \
+    logical_port=$sw0 ip_prefix=172.16.1.0/24 nexthop=10.0.0.11
+check ovn-nbctl --wait=sb sync
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep -c 172.16.1.0], [0], [1
+])
+
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+check ovn-sbctl --all destroy Learned_Route
+check ovn-nbctl --wait=sb sync
+check_engine_compute learned_route_sync incremental
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep -c 172.16], [1], [0
+])
+
+# Both kinds are removed once the router stops dynamic routing.
+check_uuid ovn-sbctl create Learned_Route datapath=$datapath \
+    logical_port=$sw0 ip_prefix=172.16.0.0/24 nexthop=10.0.0.11 \
+    external_ids:chassis-local=true
+check_uuid ovn-sbctl create Learned_Route datapath=$datapath \
+    logical_port=$sw0 ip_prefix=172.16.1.0/24 nexthop=10.0.0.11
+check ovn-nbctl --wait=sb sync
+check_row_count Learned_Route 2
+check ovn-nbctl --wait=sb remove Logical_Router lr0 option dynamic-routing
+check_row_count Learned_Route 0
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([dynamic-routing - route learning ecmp])
 AT_KEYWORDS([dynamic-routing])
 ovn_start

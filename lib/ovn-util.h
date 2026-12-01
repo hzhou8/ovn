@@ -42,6 +42,9 @@
  * Advertised_Route.external_ids so the controller can look up
  * matching Service_Monitor rows. */
 #define OVN_AR_HEALTH_CHECKS_KEY "health-checks"
+/* Learned_Route.external_ids key set by ovn-controller on the routes it
+ * installs itself.  ovn-northd does not translate such rows. */
+#define OVN_LR_CHASSIS_LOCAL_KEY "chassis-local"
 
 #define ETH_CRC_LENGTH 4
 #define ETHERNET_OVERHEAD (ETH_HEADER_LEN + ETH_CRC_LENGTH)
