@@ -92,6 +92,8 @@ static struct ovn_netlink_notifier notifiers[OVN_NL_NOTIFIER_MAX] = {
 
 static struct nln *nln_handle;
 static union ovn_notifier_msg_change nln_msg_change;
+/* Number of times notifications were reported lost. */
+static uint64_t n_lost_reports;
 
 static int
 ovn_netlink_notifier_parse(struct ofpbuf *buf, void *change_)
@@ -132,6 +134,7 @@ ovn_netlink_notifier_report_lost(struct ovn_netlink_notifier *notifier)
     VLOG_INFO_RL(&rl, "Missed %s table notifications, resyncing.",
                  notifier->name);
     notifier->lost = true;
+    n_lost_reports++;
 }
 
 static void
@@ -314,9 +317,21 @@ ovn_netlink_notifiers_run(void)
         }
     }
 
-    if (nln_handle) {
-        nln_run(nln_handle);
+    if (!nln_handle) {
+        return;
     }
+
+    /* nln_run() stops reading at a receive buffer overflow, but the kernel
+     * reports an overflow only once and then silently drops notifications
+     * until the queue is drained.  Drain it before the tables are read
+     * again, so that no change after that read is missed. */
+    uint64_t n_lost;
+    do {
+        n_lost = n_lost_reports;
+        nln_run(nln_handle);
+        /* Lets nln_run() read again in this iteration. */
+        nln_wait(nln_handle);
+    } while (n_lost != n_lost_reports);
 }
 
 void
