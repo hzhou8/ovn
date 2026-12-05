@@ -53,6 +53,11 @@ enum ovn_route_source {
 #define OVN_LR_IN_IP_ROUTING_TABLE      16
 #define OVN_LR_IN_IP_ROUTING_ECMP_TABLE 17
 
+/* ECMP group ids are per logical router and stored in reg8[0..15].
+ * ovn-northd assigns the ids in [1, OVN_NORTHD_ECMP_GROUP_ID_MAX], the ids
+ * above are reserved for ovn-controller. */
+#define OVN_NORTHD_ECMP_GROUP_ID_MAX 0x7fff
+
 uint16_t ovn_route_calc_priority(int plen, enum ovn_route_source source,
                                  bool override_connected,
                                  bool is_src_route,

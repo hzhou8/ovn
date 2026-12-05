@@ -17,6 +17,7 @@
 #include <config.h>
 #include <stdbool.h>
 
+#include "lib/ovn-route-prio.h"
 #include "northd/lflow-mgr.h"
 #include "openvswitch/vlog.h"
 #include "northd.h"
@@ -375,12 +376,12 @@ ecmp_find_same_hash(const uint32_t *hashes, const uint16_t *ids,
 }
 
 static uint16_t
-ecmp_id_from_hash(uint32_t hash, size_t round)
+ecmp_id_from_hash(uint32_t hash, size_t round, uint16_t max_id)
 {
-    return hash_int(round, hash) % UINT16_MAX + 1;
+    return hash_int(round, hash) % max_id + 1;
 }
 
-/* Gives each of the 'n_elements' elements a distinct id in [1, UINT16_MAX]
+/* Gives each of the 'n_elements' elements a distinct id in [1, 'max_id']
  * derived from 'hashes', so that the id of an element does not depend on the
  * order in which the elements are passed, nor on the ids of unrelated
  * elements.
@@ -396,7 +397,8 @@ ecmp_id_from_hash(uint32_t hash, size_t round)
  * collide after ECMP_ID_MAX_ROUNDS rounds, take the next free id in the
  * order they are passed. */
 static void
-ecmp_assign_ids(const uint32_t *hashes, uint16_t *ids, size_t n_elements)
+ecmp_assign_ids(const uint32_t *hashes, uint16_t *ids, size_t n_elements,
+                uint16_t max_id)
 {
     struct hmap slots = HMAP_INITIALIZER(&slots);
     /* The slot that each element claims in the current round. */
@@ -412,7 +414,7 @@ ecmp_assign_ids(const uint32_t *hashes, uint16_t *ids, size_t n_elements)
          round++) {
         for (size_t i = 0; i < n_elements; i++) {
             if (!ids[i] && !same_hash[i]) {
-                uint16_t id = ecmp_id_from_hash(hashes[i], round);
+                uint16_t id = ecmp_id_from_hash(hashes[i], round, max_id);
                 claims[i] = ecmp_id_slot_get(&slots, id);
                 claims[i]->n_claims++;
             }
@@ -448,9 +450,9 @@ ecmp_assign_ids(const uint32_t *hashes, uint16_t *ids, size_t n_elements)
         if (ids[i]) {
             continue;
         }
-        uint16_t id = ecmp_id_from_hash(hashes[i], 0);
+        uint16_t id = ecmp_id_from_hash(hashes[i], 0, max_id);
         while ((slot = ecmp_id_slot_get(&slots, id))->taken) {
-            id = id % UINT16_MAX + 1;
+            id = id % max_id + 1;
         }
         slot->taken = true;
         ids[i] = id;
@@ -486,7 +488,7 @@ ecmp_group_finalize(struct ecmp_groups_node *group)
     VECTOR_FOR_EACH_PTR (&group->route_list, er) {
         hashes[i++] = ecmp_member_hash(er->route);
     }
-    ecmp_assign_ids(hashes, ids, n_members);
+    ecmp_assign_ids(hashes, ids, n_members, UINT16_MAX);
     i = 0;
     VECTOR_FOR_EACH_PTR (&group->route_list, er) {
         er->id = ids[i++];
@@ -539,7 +541,7 @@ group_ecmp_datapath_finalize(struct group_ecmp_datapath *gn)
         groups[i] = eg;
         hashes[i++] = ecmp_group_hash(eg);
     }
-    ecmp_assign_ids(hashes, ids, n_groups);
+    ecmp_assign_ids(hashes, ids, n_groups, OVN_NORTHD_ECMP_GROUP_ID_MAX);
     for (i = 0; i < n_groups; i++) {
         groups[i]->id = ids[i];
     }
@@ -552,7 +554,7 @@ static struct ecmp_groups_node *
 ecmp_groups_add(struct group_ecmp_datapath *gn,
                 const struct parsed_route *route)
 {
-    if (hmap_count(&gn->ecmp_groups) == UINT16_MAX) {
+    if (hmap_count(&gn->ecmp_groups) == OVN_NORTHD_ECMP_GROUP_ID_MAX) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "too many ecmp groups.");
         return NULL;

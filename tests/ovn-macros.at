@@ -1592,15 +1592,16 @@ ovn_strip_ecmp_ids() {
 }
 
 # ecmp_ids LR PREFIX: prints the group id and the comma separated member ids
-# of the ECMP group of PREFIX on LR, and fails if the members listed in its
-# select() action are not the ones that have a flow in lr_in_ip_routing_ecmp.
+# of the ECMP group of PREFIX on LR, and fails if the group id is not in the
+# range of ovn-northd or the members listed in its select() action are not
+# the ones that have a flow in lr_in_ip_routing_ecmp.
 ecmp_ids() {
     local flows gid sel mids
     flows=$(ovn-sbctl dump-flows $1)
     gid=$(echo "$flows" | sed -n "s|.*ip[[46]]\.dst == $2).*reg8\[[0\.\.15\]] = \([[0-9]]*\);.*|\1|p")
     sel=$(echo "$flows" | sed -n "s|.*ip[[46]]\.dst == $2).*select(\([[^)]]*\));.*|\1|p" | tr -d ' ')
     mids=$(echo "$flows" | sed -n "s|.*(reg8\[[0\.\.15\]] == $gid && reg8\[[16\.\.31\]] == \([[0-9]]*\)).*|\1|p" | sort -n | paste -sd, -)
-    if test -z "$gid" || test "$sel" != "$mids"; then
+    if test -z "$gid" || test "$gid" -gt 32767 || test "$sel" != "$mids"; then
         echo "$2: group '$gid', select($sel) != members($mids)" >&2
         return 1
     fi
